@@ -1,6 +1,9 @@
+# nRF Connect SDK (installed by nRF Connect for VS Code, not tracked)
+/3.4.3/
+
+# build output
+build*/
+
 # editors
 *.swp
 *~
-
-# build
-/build*/
