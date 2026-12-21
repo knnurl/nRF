@@ -1,5 +1,6 @@
 {
     "nrf-connect.applications": [
-        "${workspaceFolder}\\Blinky"
+        "${workspaceFolder}\\Blinky",
+        "${workspaceFolder}\\l2_e2"
     ]
 }

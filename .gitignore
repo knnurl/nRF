@@ -7,3 +7,6 @@ build*/
 # editors
 *.swp
 *~
+
+# Nordic course repo (separate git clone; exercises are copied out to the root)
+/ncs-fund/
