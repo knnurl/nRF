@@ -1,0 +1,12 @@
+/*
+ * Start the IMU driver from main() instead of at boot.
+ *
+ * On this board the LSM6DS3TR-C does not answer on I2C until some time after
+ * boot. Started at boot, the driver's first transfer fails (-EIO, logged as
+ * "failed to reboot device") and the device stays "not ready" for good.
+ * Deferring the init lets main() wait until WHO_AM_I answers, then call
+ * device_init().
+ */
+&lsm6ds3tr_c {
+	zephyr,deferred-init;
+};

@@ -1,6 +1,11 @@
 {
     "nrf-connect.applications": [
         "${workspaceFolder}\\Blinky",
-        "${workspaceFolder}\\l2_e2"
+        "${workspaceFolder}\\lsm6dsl",
+        "${workspaceFolder}\\ncs-fund\\l2\\l2_e1",
+        "${workspaceFolder}\\l2_e2",
+        "${workspaceFolder}\\imu_test",
+        "${workspaceFolder}\\imu_ml",
+        "${workspaceFolder}\\tflm_hello"
     ]
 }

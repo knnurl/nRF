@@ -10,3 +10,7 @@ build*/
 
 # Nordic course repo (separate git clone; exercises are copied out to the root)
 /ncs-fund/
+
+# external downloads (re-fetch: see imu_ml/README.md)
+/modules/
+/ml_downloads/
