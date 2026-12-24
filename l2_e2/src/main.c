@@ -23,7 +23,8 @@ static const struct gpio_dt_spec led0 = GPIO_DT_SPEC_GET(LED0_NODE, gpios);
 /* STEP 4 - Define the callback function */
 void button_pressed(const struct device *dev, struct gpio_callback *cb, uint32_t pins) 
 {
-	gpio_pin_toggle_dt(&led0);
+	//gpio_pin_toggle_dt(&led0);
+	gpio_pin_set_dt(&led0, gpio_pin_get_dt(&button));
 }
 
 /* STEP 5 - Define a variable of type static struct gpio_callback */
@@ -51,7 +52,7 @@ int main(void)
 		return -1;
 	}
 	/* STEP 3 - Configure the interrupt on the button's pin */
-	ret = gpio_pin_interrupt_configure_dt(&button, GPIO_INT_EDGE_TO_ACTIVE);
+	ret = gpio_pin_interrupt_configure_dt(&button, GPIO_INT_EDGE_BOTH);
 	/* STEP 6 - Initialize the static struct gpio_callback variable   */
 	gpio_init_callback(&button_cb_data, button_pressed, BIT(button.pin));
 
