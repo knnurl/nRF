@@ -8,10 +8,10 @@ Driver units: accelerometer in **m/s²**, gyro in **rad/s**.
 
 | Path | What it is |
 |---|---|
-| `nRF/imu_test` | IMU sanity test; LED shows orientation, no PC needed |
-| `nRF/lsm6dsl` | Zephyr's LSM6DSL sample (data-ready interrupt, serial output) |
-| `nRF/imu_ml` | Data logger + numpy-trained classifier (this folder) |
-| `nRF/tflm_hello` | TensorFlow Lite Micro `hello_world` (sine model) for the XIAO |
+| `nRF/imu_test` | IMU sanity test; LED shows orientation, no PC needed. **Verified on the board.** |
+| `nRF/lsm6dsl` | Zephyr's LSM6DSL sample. **Fails on this board as is** (IMU starts at boot; see Gotchas) |
+| `nRF/imu_ml` | Data logger + numpy-trained classifier (this folder). Builds; not yet run on the board |
+| `nRF/tflm_hello` | TensorFlow Lite Micro `hello_world` (sine model). Builds; not yet run on the board |
 | `nRF/modules/tflite-micro` | TFLite Micro library, pinned to the SDK revision `fcc760af` |
 | `nRF/ml_downloads/magic_wand_data` | Magic-wand gesture dataset (wing / ring / slope / negative) |
 | `3.4.3/zephyr/samples/modules/tflite-micro/magic_wand` | Gesture CNN sample + its training scripts |
@@ -24,7 +24,10 @@ Driver units: accelerometer in **m/s²**, gyro in **rad/s**.
   overlays or `model.h`.
 - **Flash:** double-tap the reset button (a USB drive appears), then Flash, or copy
   `build/<app>/zephyr/zephyr.uf2` onto the drive.
-- **Find the serial port:** `python -m serial.tools.list_ports`
+- **Find the serial port:** `python -m serial.tools.list_ports -v`. The bootloader
+  and your app show up as **different** ports: the app is the one with
+  `VID:PID=2FE3:...` (here COM38); `2886:0045` (here COM37) is the bootloader.
+  The examples below say `COM5`: use your app's port.
 - **Watch serial output:** `python -m serial.tools.miniterm COM5` (Ctrl+] quits),
   or the nRF Serial Terminal in VS Code. Only one program can hold the port.
 
@@ -38,8 +41,12 @@ Flash it, then unplug from the PC if you like (battery works).
 | white | rotating faster than 200 °/s |
 | blinking red | sensor failed to start (the serial port repeats the reason every second) |
 
+The LED comes on about 1 s after boot (the IMU takes ~0.5 s to answer; see Gotchas).
 On USB it also prints accel and gyro at 10 Hz. Flat and still you should see
 z ≈ +9.8 and gyro ≈ 0. If z is ≈ −9.8 the board is upside down: that is correct.
+Tilted, the three accel values share the 9.8: √(x² + y² + z²) ≈ 9.6–9.8 is normal.
+A steady gyro offset of 0.02–0.07 rad/s at rest is normal sensor bias (measured
+on this board); subtract it if you integrate the gyro.
 
 ## Step 2 - Your own gesture classifier (`imu_ml`)
 
@@ -143,6 +150,8 @@ The same `data/*.csv` files work for a Keras model. The outline:
   IMU sampling frequency in code (the driver starts powered down).
 - Copy the sample into `nRF/` first (as for `tflm_hello`), add the UF2 and
   `EXTRA_ZEPHYR_MODULES` lines to its `CMakeLists.txt`.
+- Add the IMU start-up fix from Gotchas: copy `imu_test/boards/` into it and call
+  `wait_for_imu()` then `device_init()` before the first sensor read.
 - The prebuilt model was trained on another board's sensor, so axis directions
   and scaling may not match yours. Expect poor accuracy until you retrain.
 - Training: copy `ml_downloads/magic_wand_data/*` into the sample's `train/data/`,
@@ -166,7 +175,6 @@ The same `data/*.csv` files work for a Keras model. The outline:
   `CONFIG_LOG_MODE_IMMEDIATE` on the USB console: it hung the board at boot.
 - **Debug build:** `imu_test/debug.conf` turns on driver logs. Add it as an extra
   Kconfig fragment in the build configuration (or `-- -DEXTRA_CONF_FILE=debug.conf`).
-
 - **Never sleep in a GPIO callback or sensor trigger handler.** They run in
   interrupt context; `k_msleep()` there hangs the board.
 - **Pristine build after `train.py`.** CMake only checks for `src/model.h` when it
