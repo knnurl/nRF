@@ -40,6 +40,11 @@ except `display_test` (stage 2, built, not yet run on hardware).
      is ~4.5 °/s, so the gate must use bias-corrected ω.
    - Gentle braking (0.1 g → `‖a‖` = 1.005 g) is invisible to any magnitude gate, so the
      accel correction must also be **slow** (time constant of seconds, via its noise R).
+   - **Compare `‖a‖` with a measured g, not 9.81.** At rest this board reads 10.14 m/s²
+     with gravity on Z and 9.79 on Y: Z reads ~0.33 m/s² (0.034 g) high, about 7× the
+     0.005 g of gentle braking (measured 2026-12-25, still recordings and a car drive).
+     Use the `‖a‖` averaged over the power-on stillness window as g; that holds because
+     the frame mount doesn't move. A 6-position offset calibration would remove it fully.
 3. **Pedalling shows up below ~5 Hz.** Cadence 60–90 rpm = 1–1.5 rev/s. Lateral rocking is
    at 1× cadence, but vertical pedal force peaks twice per revolution (left + right
    downstroke) → **2–3 Hz**, plus harmonics. Road bands therefore start at **5 Hz**, not 3.
@@ -379,3 +384,11 @@ braking and banked-turn scenarios. Starting point: section 1, fact 2.
   road signal `‖a‖` without the MEKF; RMS and crest above 5 Hz; ZARU on the settled middle
   of a stop; label-edge trimming; QSPI ~14 min; logger before the on-board MEKF (stages
   reordered).
+
+2026-12-25: first vehicle data (`imu_ml/ml/field/car140_*.csv`: board resting in a car at
+140 km/h, imu_ml polling at 50 Hz).
+- 48% of the `|a|` vibration power and 93% of the gyro power sit at 12–25 Hz, the top of
+  what 50 Hz shows, so road texture needs the 208 Hz data-ready sampling planned here.
+  Polling below the IMU's ODR (imu_ml: 50 Hz from 104 Hz) folds 25–52 Hz content down.
+- Gyro bias in the car matched the desk value to within 0.004 rad/s (supports small Q_b).
+- **Added:** accel Z offset ~+0.33 m/s² → compare `‖a‖` with g measured at power-on.
