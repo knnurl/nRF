@@ -1,6 +1,6 @@
 """Record labelled IMU samples from the XIAO running imu_ml.
 
-Usage:  python capture.py COM5 wave 10
+Usage:  python capture.py auto wave 10     (or a port name such as COM5)
         -> after a 3 s countdown, records 10 s into data/wave_<n>.csv
 
 Needs only pyserial. Close any other serial monitor on the port first.
@@ -10,14 +10,25 @@ import sys
 import time
 
 import serial
+import serial.tools.list_ports
 
 COLUMNS = "ax,ay,az,gx,gy,gz"
+
+
+def find_port(arg):
+    """'auto' -> the app's USB port (VID 0x2FE3), not the bootloader's (0x2886)."""
+    if arg.lower() != "auto":
+        return arg
+    for p in serial.tools.list_ports.comports():
+        if p.vid == 0x2FE3:
+            return p.device
+    sys.exit("no XIAO app port (VID 0x2FE3) found - is imu_ml running?")
 
 
 def main():
     if len(sys.argv) != 4:
         sys.exit(__doc__)
-    port, label, seconds = sys.argv[1], sys.argv[2], float(sys.argv[3])
+    port, label, seconds = find_port(sys.argv[1]), sys.argv[2], float(sys.argv[3])
     if "_" in label:
         sys.exit("label must not contain '_' (train.py splits the file name on it)")
 
@@ -48,6 +59,8 @@ def main():
                     continue
                 rows.append(line)
 
+    if not rows:
+        sys.exit("no samples received - is the board running imu_ml?")
     out.write_text(COLUMNS + "\n" + "\n".join(rows) + "\n")
     print(f"saved {len(rows)} samples ({len(rows) / seconds:.0f} Hz) to {out}")
 

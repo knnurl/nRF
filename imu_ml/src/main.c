@@ -90,40 +90,90 @@ static void show_colour(uint8_t c)
 	}
 }
 
-#if HAVE_MODEL
-#define N_MAG 2 /* |a|, |g|: do not depend on how the board is held */
-
-static float window[WINDOW][N_MAG]; /* ring buffer of the last WINDOW samples */
-
-/* Per magnitude: log of mean, std, min, max -> N_FEATURES = 4 * N_MAG. */
-static void features(float out[N_FEATURES])
+/* Blink red forever, repeating the reason: a serial monitor opened after
+ * boot would miss a message printed once.
+ */
+static void fail(const char *why)
 {
-	for (int ch = 0; ch < N_MAG; ch++) {
-		float sum = 0, sq = 0, mn = INFINITY, mx = -INFINITY;
-
-		for (int i = 0; i < WINDOW; i++) {
-			float v = window[i][ch]; /* order does not matter for these */
-
-			sum += v;
-			mn = MIN(mn, v);
-			mx = MAX(mx, v);
-		}
-		float mean = sum / WINDOW;
-
-		/* Second pass: sum of squared deviations. E[v^2] - mean^2 would
-		 * cancel catastrophically in float (|a| ~ 9.8, std at rest ~ 0.02).
-		 */
-		for (int i = 0; i < WINDOW; i++) {
-			float d = window[i][ch] - mean;
-
-			sq += d * d;
-		}
-
-		out[ch * 4 + 0] = mean;
-		out[ch * 4 + 1] = sqrtf(sq / WINDOW);
-		out[ch * 4 + 2] = mn;
-		out[ch * 4 + 3] = mx;
+	while (1) {
+		printf("# ERROR: %s\n", why);
+		show_colour(1);
+		k_msleep(200);
+		show_colour(0);
+		k_msleep(200);
 	}
+}
+
+#if HAVE_MODEL
+BUILD_ASSERT(N_FEATURES == 7, "features() below computes 7 values: update it to match ml/train.py");
+
+static float window[WINDOW][N_CH]; /* ring buffer of the last WINDOW samples */
+
+/* Must match features() in ml/train.py. head = index of the oldest sample.
+ * Per 3-axis signal x (accel, then gyro): RMS and max of |x - mean(x)|, RMS of
+ * |x[t] - x[t-1]|; then std of |a|; then log. None of them depends on how the
+ * board is held or on the gyro bias.
+ */
+static void features(int head, float out[N_FEATURES])
+{
+	int n = 0;
+
+	for (int c0 = 0; c0 < N_CH; c0 += 3) { /* c0 = 0: accel, 3: gyro */
+		float mean[3] = {0, 0, 0};
+
+		for (int i = 0; i < WINDOW; i++) {
+			for (int k = 0; k < 3; k++) {
+				mean[k] += window[i][c0 + k];
+			}
+		}
+		for (int k = 0; k < 3; k++) {
+			mean[k] /= WINDOW;
+		}
+
+		float sum_d2 = 0, max_d2 = 0, sum_j2 = 0;
+
+		for (int i = 0; i < WINDOW; i++) { /* oldest to newest */
+			const float *x = window[(head + i) % WINDOW] + c0;
+			const float *prev = window[(head + i + WINDOW - 1) % WINDOW] + c0;
+			float d2 = 0, j2 = 0;
+
+			for (int k = 0; k < 3; k++) {
+				float d = x[k] - mean[k];
+				float j = x[k] - prev[k];
+
+				d2 += d * d;
+				j2 += j * j;
+			}
+			sum_d2 += d2;
+			max_d2 = MAX(max_d2, d2);
+			if (i > 0) { /* the oldest sample has no predecessor in the window */
+				sum_j2 += j2;
+			}
+		}
+		out[n++] = sqrtf(sum_d2 / WINDOW);
+		out[n++] = sqrtf(max_d2);
+		out[n++] = sqrtf(sum_j2 / (WINDOW - 1));
+	}
+
+	/* std of |a|, two passes: E[v^2] - mean^2 would cancel catastrophically
+	 * in float (|a| ~ 9.8, std at rest ~ 0.02).
+	 */
+	static float mag[WINDOW]; /* static: main's stack is only 1 KB */
+	float sum = 0, sq = 0;
+
+	for (int i = 0; i < WINDOW; i++) {
+		const float *a = window[i];
+
+		mag[i] = sqrtf(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]);
+		sum += mag[i];
+	}
+	for (int i = 0; i < WINDOW; i++) {
+		float d = mag[i] - sum / WINDOW;
+
+		sq += d * d;
+	}
+	out[n++] = sqrtf(sq / WINDOW);
+
 	for (int j = 0; j < N_FEATURES; j++) {
 		out[j] = logf(out[j] + 1e-6f);
 	}
@@ -164,15 +214,16 @@ int main(void)
 		gpio_pin_configure_dt(&leds[i], GPIO_OUTPUT_INACTIVE);
 	}
 
-	if (wait_for_imu(2000) || device_init(imu) || set_ranges() ||
+	if (wait_for_imu(2000)) {
+		fail("IMU did not answer WHO_AM_I on I2C");
+	}
+	if (device_init(imu)) {
+		fail("IMU driver init failed");
+	}
+	if (set_ranges() ||
 	    sensor_attr_set(imu, SENSOR_CHAN_ACCEL_XYZ, SENSOR_ATTR_SAMPLING_FREQUENCY, &odr) ||
 	    sensor_attr_set(imu, SENSOR_CHAN_GYRO_XYZ, SENSOR_ATTR_SAMPLING_FREQUENCY, &odr)) {
-		while (1) { /* blink red: IMU failed */
-			show_colour(1);
-			k_msleep(200);
-			show_colour(0);
-			k_msleep(200);
-		}
+		fail("IMU range/ODR setup failed");
 	}
 
 	printf("# imu_ml: %d Hz, model %s\n", SAMPLE_HZ, HAVE_MODEL ? "loaded" : "none");
@@ -205,8 +256,9 @@ int main(void)
 		       (double)s[2], (double)s[3], (double)s[4], (double)s[5]);
 
 #if HAVE_MODEL
-		window[head][0] = sqrtf(s[0] * s[0] + s[1] * s[1] + s[2] * s[2]);
-		window[head][1] = sqrtf(s[3] * s[3] + s[4] * s[4] + s[5] * s[5]);
+		for (int c = 0; c < N_CH; c++) {
+			window[head][c] = s[c];
+		}
 		head = (head + 1) % WINDOW; /* head now points at the oldest sample */
 		filled = MIN(filled + 1, WINDOW);
 
@@ -215,7 +267,7 @@ int main(void)
 			int cls;
 
 			since = 0;
-			features(f);
+			features(head, f);
 			cls = classify(f, &p);
 			show_colour(model_colours[cls]);
 			printf("# pred: %s %.2f\n", model_labels[cls], (double)p);

@@ -3,9 +3,11 @@
 Usage:  python train.py
 
 Needs only numpy. Files are named <label>_<n>.csv (made by capture.py).
-Model: mean/std/min/max of the accel and gyro magnitudes over a sliding window
-(magnitudes do not depend on how the board is held), standardised,
-then softmax (multinomial logistic) regression trained by gradient descent.
+Model: per-window statistics of the accel and gyro signals with their window
+mean removed (so they depend neither on how the board is held nor on the gyro's
+bias), standardised, then softmax (multinomial logistic) regression trained by
+gradient descent. Scored by leaving out one whole recording at a time; the
+exported model is then trained on all recordings.
 """
 import pathlib
 import sys
@@ -27,16 +29,50 @@ HERE = pathlib.Path(__file__).parent
 
 
 def features(win):
-    """win: (WINDOW, 6) -> (8,). Must match features() in src/main.c.
+    """win: (WINDOW, 6) -> (7,). Must match features() in src/main.c.
 
-    |a| and |g| per sample, then mean/std/min/max of each over the window,
-    then log: the values span 0.001 (still) to 10+ (shake), and log makes a
-    7x step count the same at either end.
+    Columns: ax, ay, az (m/s^2), gx, gy, gz (rad/s). The features must not
+    change when the board is rotated or the gyro has a different bias;
+    check_invariance() tests both before training.
+    Per 3-axis signal x (accel, then gyro):
+      - RMS and max of |x - mean(x)|: how much it moves. Removing the window
+        mean removes gravity's direction and the gyro bias.
+      - RMS of |x[t] - x[t-1]|: how sharply. A sample-to-sample difference
+        has no bias either; with the RMS it separates shakes from smooth circles.
+    Plus std of |a|: motion along gravity only (|a| ignores sideways motion).
+    Then log: the values span 0.001 (still) to 10+ (shake), and log makes a
+    7x step count the same at either end. No min: a back-and-forth motion
+    passes through its mean, so min |x - mean(x)| is ~0 and its log is noise.
     """
-    mag = np.column_stack([np.linalg.norm(win[:, :3], axis=1),
-                           np.linalg.norm(win[:, 3:], axis=1)])
-    f = np.stack([mag.mean(0), mag.std(0), mag.min(0), mag.max(0)], axis=1).ravel()
-    return np.log(f + 1e-6)
+    a, g = win[:, :3], win[:, 3:]
+    f = []
+    for x in (a, g):
+        d2 = ((x - x.mean(0)) ** 2).sum(1)        # squared |x - mean(x)| per sample
+        j2 = (np.diff(x, axis=0) ** 2).sum(1)     # squared |x[t] - x[t-1]|
+        f += [np.sqrt(d2.mean()), np.sqrt(d2.max()), np.sqrt(j2.mean())]
+    f.append(np.linalg.norm(a, axis=1).std())
+    return np.log(np.array(f) + 1e-6)
+
+
+def check_invariance():
+    """The same window with the board rotated and the gyro bias changed must
+    give the same features.
+
+    imu_ml's first features used |g|, which includes the gyro bias (~0.08 rad/s
+    on this board): adding 0.1 rad/s of bias sent 'handheld' to the wrong class
+    in almost every held-out window. This catches that before any training.
+    """
+    rng = np.random.default_rng(0)
+    win = rng.normal(0, 1, (WINDOW, 6))
+    win[:, 2] += 9.81                                   # gravity
+    q, _ = np.linalg.qr(rng.normal(size=(3, 3)))
+    q *= np.sign(np.linalg.det(q))                      # a rotation (det +1)
+    moved = np.hstack([win[:, :3] @ q.T, win[:, 3:] @ q.T + [0.2, -0.15, 0.1]])
+    err = np.max(np.abs(features(win) - features(moved)))
+    if err > 1e-6:
+        sys.exit(f"features() changes when the board is rotated or the gyro bias "
+                 f"changes (max difference {err:.2g}): remove the window mean first")
+    print(f"invariance check passed (max difference {err:.1g})")
 
 
 def windows(sig):
@@ -48,30 +84,44 @@ def load():
     if not files:
         sys.exit("no data/*.csv yet - record some with capture.py")
     labels = sorted({f.stem.rsplit("_", 1)[0] for f in files})
-    per_file = []  # (label index, feature matrix) per recording
+    per_file = []  # (file name, label index, feature matrix) per recording
     for f in files:
         sig = np.loadtxt(f, delimiter=",", skiprows=1, ndmin=2)
         ws = windows(sig)
         if not ws:
             print(f"skip {f.name}: shorter than one window ({len(sig)} < {WINDOW})")
             continue
-        per_file.append((labels.index(f.stem.rsplit("_", 1)[0]),
+        per_file.append((f.name, labels.index(f.stem.rsplit("_", 1)[0]),
                          np.array([features(w) for w in ws])))
     return labels, per_file
 
 
-def split(per_file, n_classes):
-    """Hold out whole recordings, not windows: overlapping windows from one
-    recording are near-copies, so mixing them would fake a high score."""
-    train, test = [], []
-    for c in range(n_classes):
-        recs = [r for r in per_file if r[0] == c]
-        (test if len(recs) > 1 else train).append(recs[-1])
-        train.extend(recs[:-1])
-    stack = lambda rs: (np.vstack([x for _, x in rs]) if rs else np.empty((0, 8)),
-                        np.concatenate([[c] * len(x) for c, x in rs]).astype(int)
-                        if rs else np.empty(0, int))
-    return stack(train), stack(test)
+def standardiser(X):
+    mu, sigma = X.mean(0), X.std(0)
+    sigma[sigma < 1e-6] = 1.0  # constant feature: avoid divide-by-zero
+    return mu, sigma
+
+
+def loro(per_file, k, fit_predict):
+    """Leave one recording out, for every recording: train on the rest, test on it.
+
+    Whole recordings, not windows: overlapping windows from one recording are
+    near-copies, so mixing them would fake a high score. Every recording is
+    tested once, which matters with only a few recordings per label.
+    fit_predict(X_train, y_train, X_test, k) returns predicted labels for X_test.
+    """
+    y_true, y_pred = [], []
+    for i, (name, c, X_te) in enumerate(per_file):
+        rest = [r for j, r in enumerate(per_file) if j != i]
+        X_tr = np.vstack([x for _, _, x in rest])
+        y_tr = np.concatenate([[cc] * len(x) for _, cc, x in rest]).astype(int)
+        mu, sigma = standardiser(X_tr)
+        pred = fit_predict((X_tr - mu) / sigma, y_tr, (X_te - mu) / sigma, k)
+        if (pred != c).any():
+            print(f"  held out {name}: {(pred == c).mean():.0%} correct")
+        y_true.append(np.full(len(X_te), c))
+        y_pred.append(pred)
+    return np.concatenate(y_true), np.concatenate(y_pred)
 
 
 def softmax(z):
@@ -90,11 +140,12 @@ def fit(X, y, k):
     return W, b
 
 
-def report(name, X, y, W, b, labels):
-    if not len(y):
-        print(f"{name}: no data (record 2+ files per label to get a test score)")
-        return
-    pred = (X @ W.T + b).argmax(1)
+def softmax_fit_predict(X_tr, y_tr, X_te, k):
+    W, b = fit(X_tr, y_tr, k)
+    return (X_te @ W.T + b).argmax(1)
+
+
+def report(name, y, pred, labels):
     print(f"{name} accuracy: {(pred == y).mean():.1%} on {len(y)} windows")
     k = len(labels)
     cm = np.zeros((k, k), int)
@@ -139,18 +190,21 @@ static const float model_b[N_CLASSES] = {{{c_array(b)}}};
 
 
 def main():
+    check_invariance()
     labels, per_file = load()
     if len(labels) < 2:
         sys.exit(f"need at least 2 labels, have {labels}")
-    (Xtr, ytr), (Xte, yte) = split(per_file, len(labels))
+    k = len(labels)
 
-    mu, sigma = Xtr.mean(0), Xtr.std(0)
-    sigma[sigma < 1e-6] = 1.0  # constant feature: avoid divide-by-zero
-    norm = lambda X: (X - mu) / sigma
+    y, pred = loro(per_file, k, softmax_fit_predict)
+    report("test (leave one recording out)", y, pred, labels)
 
-    W, b = fit(norm(Xtr), ytr, len(labels))
-    report("train", norm(Xtr), ytr, W, b, labels)
-    report("test ", norm(Xte), yte, W, b, labels)
+    # The exported model learns from every recording.
+    X = np.vstack([x for _, _, x in per_file])
+    y = np.concatenate([[c] * len(x) for _, c, x in per_file]).astype(int)
+    mu, sigma = standardiser(X)
+    W, b = fit((X - mu) / sigma, y, k)
+    report("train (all recordings)", y, ((X - mu) / sigma @ W.T + b).argmax(1), labels)
     export(labels, mu, sigma, W, b)
 
 

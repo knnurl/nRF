@@ -6,18 +6,18 @@
 #define WINDOW 100
 #define STEP 25
 #define N_CLASSES 4
-#define N_FEATURES 8
+#define N_FEATURES 7
 
 static const char *const model_labels[N_CLASSES] = {"circle", "handheld", "shake", "still"};
 static const unsigned char model_colours[N_CLASSES] = {1, 5, 2, 4};
-static const float model_mu[N_FEATURES] = {2.46813f, -1.8034f, 2.17549f, 2.6446f, -1.55995f, -4.06884f, -2.2445f, -1.21988f};
-static const float model_sigma[N_FEATURES] = {0.345082f, 2.28776f, 0.203836f, 0.640795f, 1.41764f, 2.74685f, 0.914149f, 1.67482f};
+static const float model_mu[N_FEATURES] = {-1.05443f, -0.17503f, -1.04195f, -3.02835f, -2.19173f, -3.24375f, -1.63541f};
+static const float model_sigma[N_FEATURES] = {2.40551f, 2.30752f, 2.09184f, 2.81065f, 2.67117f, 2.46985f, 2.29104f};
 static const float model_W[N_CLASSES][N_FEATURES] = {
-	{-1.29511f, 1.00421f, -0.298837f, -0.99286f, 1.56033f, 1.87301f, -0.630528f, 1.59018f},
-	{-0.0673022f, 0.949279f, 0.88641f, -0.247002f, -2.12116f, 1.45581f, -1.82674f, -1.28544f},
-	{1.35281f, 0.692273f, -0.80619f, 1.32099f, 0.748977f, 0.358919f, 1.0009f, 0.681948f},
-	{0.00959964f, -2.64576f, 0.218618f, -0.0811327f, -0.18814f, -3.68773f, 1.45637f, -0.986685f}
+	{0.409049f, 0.205881f, 0.0264678f, 2.54291f, 2.14376f, 0.427451f, -0.0250257f},
+	{-1.1438f, -1.15361f, -1.13759f, -0.313937f, -0.200717f, 0.863955f, 0.0277567f},
+	{1.89504f, 1.93965f, 2.23359f, 0.184807f, 0.374927f, 1.46354f, 1.88138f},
+	{-1.16029f, -0.991919f, -1.12247f, -2.41378f, -2.31797f, -2.75495f, -1.88411f}
 };
-static const float model_b[N_CLASSES] = {0.727315f, 0.191681f, -0.621104f, -0.297892f};
+static const float model_b[N_CLASSES] = {1.54741f, 3.01614f, -2.49485f, -2.0687f};
 
 #endif

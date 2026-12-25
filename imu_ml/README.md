@@ -56,16 +56,18 @@ Lines starting with `#` are messages, not data.
 1. **Flash `imu_ml`** (no `src/model.h` yet, so it only logs).
 2. **Record data**, from `imu_ml/ml/`:
    ```
-   python capture.py COM5 idle 10
-   python capture.py COM5 wave 10
-   python capture.py COM5 circle 10
+   python capture.py auto idle 10
+   python capture.py auto wave 10
+   python capture.py auto circle 10
    ```
+   `auto` finds the app's port (VID 2FE3); a port name such as `COM5` also works.
    Each call counts down 3 s, then records for 10 s into `data/<label>_<n>.csv`.
    Repeat each label **at least 3 times**. Vary how you do it (speed, hand, grip).
    Always include an `idle`/`nothing` class, or the model has to pick a gesture
    even when you do nothing.
-3. **Train:** `python train.py`. It prints train and test accuracy and a confusion
-   matrix, and writes `src/model.h`.
+3. **Train:** `python train.py`. It first checks that the features ignore rotation
+   and gyro bias, then prints the test accuracy and a confusion matrix, then trains
+   on all recordings and writes `src/model.h`.
 4. **Pristine build + flash `imu_ml` again.** Now it also prints `# pred: wave 0.97`
    every 0.5 s and lights the LED by class (colours per label in `COLOURS` in `ml/train.py`;
    unlisted labels show white).
@@ -73,39 +75,57 @@ Lines starting with `#` are messages, not data.
 ### How the model works
 
 - **Window:** the last 100 samples (2 s), a new decision every 25 samples (0.5 s).
-- **Features:** per sample, the magnitudes |a| = √(ax²+ay²+az²) and |g| (same for the
-  gyro); over the window, mean, std, min and max of each, then log = 8 numbers.
-  Magnitudes do not change when the board is rotated, so the model judges *how much*
-  it moves, not *which way it points*. With per-axis features it learned pose
-  shortcuts ("gravity on Z = handheld"). The log matters because the values
-  span 0.001 (still) to 10+ (shake); without it, still and handheld looked alike.
-  Trade-off: direction is gone, so e.g. side-to-side vs up-down shaking look the
-  same. Directional gestures need some per-axis features back.
+- **Features:** per 3-axis signal (accel, then gyro), first subtract its mean over
+  the window; then RMS and max of |x − mean(x)| (how much it moves) and RMS of
+  |x[t] − x[t−1]| (how sharply); plus the std of |a| = √(ax²+ay²+az²) (motion along
+  gravity); then log = 7 numbers.
+  Magnitudes do not change when the board is rotated, and removing the mean also
+  drops gravity's direction and the **gyro bias**, so the model judges *how* it
+  moves, not *which way it points* or *which board it is*. With per-axis features
+  it learned pose shortcuts ("gravity on Z = handheld"). The first version used
+  |a| and |g| directly: |g| includes the bias (~0.08 rad/s here), and adding
+  0.1 rad/s of bias to a held-out recording sent `handheld` to the wrong class in
+  almost every window. `check_invariance()` in `train.py` now catches that.
+  The log matters because the values span 0.001 (still) to 10+ (shake); without
+  it, still and handheld looked alike. Trade-off: direction is mostly gone (only
+  the std of |a| separates motion along gravity from sideways motion), so
+  directional gestures need some per-axis features back.
 - **Classifier:** standardise each feature, then softmax regression
-  (`logits = W·z + b`). It is 8 × N weights, so it fits easily on any MCU.
+  (`logits = W·z + b`). It is 7 × N weights, so it fits easily on any MCU.
 - **Test split is by recording, not by window.** Windows overlap, so two windows
   from one recording are almost identical; mixing them would fake a high score.
+  Each recording is held out in turn (`loro()`); the exported model then learns
+  from all of them.
 
 ### Reading the results
 
 - **Test score much lower than train:** too little or too uniform data. Record more, with more variety.
-- **Two gestures confused:** their mean/std/min/max look alike. Add a feature that
+- **Two gestures confused:** their features look alike. Add a feature that
   separates them (see exercises), or make the gestures more different.
 - **Works on the PC test, wrong on the board:** the features in `src/main.c` and
   `ml/train.py` no longer match, or you skipped the pristine build.
 
 ### Exercises
 
-1. Add a 5th feature per magnitude (e.g. mean absolute change between samples,
-   which captures shakiness). Change **both** `features()` functions and `N_FEATURES`.
+1. **Design your own feature set.** Rewrite `features()` in `ml/train.py` and run
+   `python train.py`; then make `features()` in `src/main.c` compute the same
+   values and update its `BUILD_ASSERT` count. Rules: remove the window mean
+   before taking magnitudes (the invariance check enforces it); avoid the min of
+   |x − mean(x)| (a back-and-forth motion passes through its mean, so its log is
+   noise); stay with operations that are easy in C (no sort or median). Ideas:
+   autocorrelation at a ~0.1 s lag (smooth circles repeat, shakes don't), mean
+   instead of RMS, per-axis features for directional gestures. Every sensible set
+   scores 100% on the current data, so record a harder pair first (slow circles
+   vs handheld) to see a difference.
 2. Only change the LED when `prob` > 0.8; otherwise show nothing.
 3. Train a scikit-learn model on the same features and compare:
    ```python
    from sklearn.ensemble import RandomForestClassifier
    import train as t
    labels, per_file = t.load()
-   (Xtr, ytr), (Xte, yte) = t.split(per_file, len(labels))
-   print(RandomForestClassifier().fit(Xtr, ytr).score(Xte, yte))
+   rf = lambda Xtr, ytr, Xte, k: RandomForestClassifier().fit(Xtr, ytr).predict(Xte)
+   y, pred = t.loro(per_file, len(labels), rf)
+   print((pred == y).mean())
    ```
    Random forests are hard to export to C by hand; that is why the firmware uses
    a linear model.
