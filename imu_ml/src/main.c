@@ -50,47 +50,82 @@ static int wait_for_imu(int timeout_ms)
 	return -ETIMEDOUT;
 }
 
+/* The driver starts at its most sensitive ranges (+/-2 g, +/-125 dps), which
+ * clip during a shake (19.6 m/s^2 and 2.5 rad/s). Widen them to +/-8 g and
+ * +/-1000 dps. Returns 0 on success, negative errno on failure.
+ */
+static int set_ranges(void)
+{
+	struct sensor_value range;
+	int rc;
+	
+	sensor_g_to_ms2(8, &range);
+	rc = sensor_attr_set(imu, SENSOR_CHAN_ACCEL_XYZ, SENSOR_ATTR_FULL_SCALE, &range);
+	if(rc) {
+		return rc;
+	}
+
+	sensor_degrees_to_rad(1000, &range);
+	rc = sensor_attr_set(imu, SENSOR_CHAN_GYRO_XYZ, SENSOR_ATTR_FULL_SCALE, &range);
+	if(rc) {
+		return rc;
+	}
+
+	return 0;
+}
+
 static const struct gpio_dt_spec leds[] = {
 	GPIO_DT_SPEC_GET(DT_ALIAS(led0), gpios), /* red */
 	GPIO_DT_SPEC_GET(DT_ALIAS(led1), gpios), /* green */
 	GPIO_DT_SPEC_GET(DT_ALIAS(led2), gpios), /* blue */
 };
 
-/* Class index -> LED colour as bits: 1 = red, 2 = green, 4 = blue. */
-static void show_class(int cls)
+/* LED colour as bits: 1 = red, 2 = green, 4 = blue, 0 = off.
+ * The colour per class comes from COLOURS in ml/train.py (model_colours).
+ */
+static void show_colour(uint8_t c)
 {
-	static const uint8_t colours[] = {1, 2, 4, 3, 5, 6, 7};
-	uint8_t c = cls < 0 ? 0 : colours[cls % ARRAY_SIZE(colours)];
-
 	for (int i = 0; i < ARRAY_SIZE(leds); i++) {
 		gpio_pin_set_dt(&leds[i], (c >> i) & 1);
 	}
 }
 
 #if HAVE_MODEL
-static float window[WINDOW][N_CH]; /* ring buffer of the last WINDOW samples */
+#define N_MAG 2 /* |a|, |g|: do not depend on how the board is held */
 
-/* Per channel: mean, std, min, max -> N_FEATURES = 4 * N_CH. */
-static void features(int head, float out[N_FEATURES])
+static float window[WINDOW][N_MAG]; /* ring buffer of the last WINDOW samples */
+
+/* Per magnitude: log of mean, std, min, max -> N_FEATURES = 4 * N_MAG. */
+static void features(float out[N_FEATURES])
 {
-	for (int ch = 0; ch < N_CH; ch++) {
+	for (int ch = 0; ch < N_MAG; ch++) {
 		float sum = 0, sq = 0, mn = INFINITY, mx = -INFINITY;
 
 		for (int i = 0; i < WINDOW; i++) {
-			float v = window[(head + i) % WINDOW][ch];
+			float v = window[i][ch]; /* order does not matter for these */
 
 			sum += v;
-			sq += v * v;
 			mn = MIN(mn, v);
 			mx = MAX(mx, v);
 		}
 		float mean = sum / WINDOW;
-		float var = sq / WINDOW - mean * mean;
+
+		/* Second pass: sum of squared deviations. E[v^2] - mean^2 would
+		 * cancel catastrophically in float (|a| ~ 9.8, std at rest ~ 0.02).
+		 */
+		for (int i = 0; i < WINDOW; i++) {
+			float d = window[i][ch] - mean;
+
+			sq += d * d;
+		}
 
 		out[ch * 4 + 0] = mean;
-		out[ch * 4 + 1] = sqrtf(var > 0 ? var : 0);
+		out[ch * 4 + 1] = sqrtf(sq / WINDOW);
 		out[ch * 4 + 2] = mn;
 		out[ch * 4 + 3] = mx;
+	}
+	for (int j = 0; j < N_FEATURES; j++) {
+		out[j] = logf(out[j] + 1e-6f);
 	}
 }
 
@@ -129,13 +164,13 @@ int main(void)
 		gpio_pin_configure_dt(&leds[i], GPIO_OUTPUT_INACTIVE);
 	}
 
-	if (wait_for_imu(2000) || device_init(imu) ||
+	if (wait_for_imu(2000) || device_init(imu) || set_ranges() ||
 	    sensor_attr_set(imu, SENSOR_CHAN_ACCEL_XYZ, SENSOR_ATTR_SAMPLING_FREQUENCY, &odr) ||
 	    sensor_attr_set(imu, SENSOR_CHAN_GYRO_XYZ, SENSOR_ATTR_SAMPLING_FREQUENCY, &odr)) {
 		while (1) { /* blink red: IMU failed */
-			show_class(0);
+			show_colour(1);
 			k_msleep(200);
-			show_class(-1);
+			show_colour(0);
 			k_msleep(200);
 		}
 	}
@@ -170,9 +205,8 @@ int main(void)
 		       (double)s[2], (double)s[3], (double)s[4], (double)s[5]);
 
 #if HAVE_MODEL
-		for (int ch = 0; ch < N_CH; ch++) {
-			window[head][ch] = s[ch];
-		}
+		window[head][0] = sqrtf(s[0] * s[0] + s[1] * s[1] + s[2] * s[2]);
+		window[head][1] = sqrtf(s[3] * s[3] + s[4] * s[4] + s[5] * s[5]);
 		head = (head + 1) % WINDOW; /* head now points at the oldest sample */
 		filled = MIN(filled + 1, WINDOW);
 
@@ -181,9 +215,9 @@ int main(void)
 			int cls;
 
 			since = 0;
-			features(head, f);
+			features(f);
 			cls = classify(f, &p);
-			show_class(cls);
+			show_colour(model_colours[cls]);
 			printf("# pred: %s %.2f\n", model_labels[cls], (double)p);
 		}
 #endif

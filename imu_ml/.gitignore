@@ -4,3 +4,7 @@
 
 # build
 /build*/
+
+# generated
+build.log
+__pycache__/

@@ -67,14 +67,22 @@ Lines starting with `#` are messages, not data.
 3. **Train:** `python train.py`. It prints train and test accuracy and a confusion
    matrix, and writes `src/model.h`.
 4. **Pristine build + flash `imu_ml` again.** Now it also prints `# pred: wave 0.97`
-   every 0.5 s and lights the LED by class (class 0 red, 1 green, 2 blue, 3 yellow...).
+   every 0.5 s and lights the LED by class (colours per label in `COLOURS` in `ml/train.py`;
+   unlisted labels show white).
 
 ### How the model works
 
 - **Window:** the last 100 samples (2 s), a new decision every 25 samples (0.5 s).
-- **Features:** mean, std, min and max of each of the 6 channels = 24 numbers.
+- **Features:** per sample, the magnitudes |a| = √(ax²+ay²+az²) and |g| (same for the
+  gyro); over the window, mean, std, min and max of each, then log = 8 numbers.
+  Magnitudes do not change when the board is rotated, so the model judges *how much*
+  it moves, not *which way it points*. With per-axis features it learned pose
+  shortcuts ("gravity on Z = handheld"). The log matters because the values
+  span 0.001 (still) to 10+ (shake); without it, still and handheld looked alike.
+  Trade-off: direction is gone, so e.g. side-to-side vs up-down shaking look the
+  same. Directional gestures need some per-axis features back.
 - **Classifier:** standardise each feature, then softmax regression
-  (`logits = W·z + b`). It is 24 × N weights, so it fits easily on any MCU.
+  (`logits = W·z + b`). It is 8 × N weights, so it fits easily on any MCU.
 - **Test split is by recording, not by window.** Windows overlap, so two windows
   from one recording are almost identical; mixing them would fake a high score.
 
@@ -88,7 +96,7 @@ Lines starting with `#` are messages, not data.
 
 ### Exercises
 
-1. Add a 5th feature per channel (e.g. mean absolute change between samples,
+1. Add a 5th feature per magnitude (e.g. mean absolute change between samples,
    which captures shakiness). Change **both** `features()` functions and `N_FEATURES`.
 2. Only change the LED when `prob` > 0.8; otherwise show nothing.
 3. Train a scikit-learn model on the same features and compare:
@@ -116,7 +124,7 @@ any app that needs TFLM, together with `CONFIG_CPP=y`, `CONFIG_STD_CPP17=y` and
 
 The same `data/*.csv` files work for a Keras model. The outline:
 
-1. Load windows of raw samples (shape `(100, 6)`) instead of 24 features.
+1. Load windows of raw samples (shape `(100, 6)`) instead of 8 features.
 2. Small model: `Conv1D(8, 5) → MaxPool → Conv1D(16, 5) → GlobalAvgPool → Dense(N, softmax)`.
 3. Convert with full int8 quantisation:
    ```python
