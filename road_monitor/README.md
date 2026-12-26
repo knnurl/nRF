@@ -23,6 +23,8 @@ the 3 local edits to the SDK's board file are reverted (kept in
 | Display GC9A01 | D1 CS, D2 RST, D3 DC, D8 SCK, D10 MOSI, 3V3, GND | checked alone with `display_test` |
 | Battery, 1S LiPo (e.g. 802030) | BAT+ / BAT− pads underneath | with a protection board; a switch in BAT+; charges over USB at 50 mA (spec section 3) |
 
+**Case:** 3D-printable, for the top tube: [case/](case/README.md).
+
 ## Build and flash
 
 nRF Connect sidebar → `road_monitor` → board `xiao_ble/nrf52840/sense` → Build
@@ -31,7 +33,7 @@ copy `build/road_monitor/zephyr/zephyr.uf2` onto the `XIAO-SENSE` drive.
 
 | Image | Size | Use |
 |---|---|---|
-| full firmware (this branch) | 467 KB flash, 140 KB RAM | dashboard, live detection, directions, and the same raw stream |
+| full firmware (this branch) | 550 KB flash, 140 KB RAM | dashboard, live detection, directions, and the same raw stream |
 | logger (tag `stage3-logger`) | 179 KB flash, 70 KB RAM | rides for training, no display needed |
 
 To build the logger again: `git worktree add ../logger stage3-logger` (its source, next to
@@ -53,23 +55,39 @@ this repo), then build `../logger/road_monitor` the same way.
 | cyan flash | heading reset |
 | blinking red | start-up failed; the USB console repeats the reason every second |
 
-**Display** (spec section 3): the outer ring is the road class (green smooth, amber
-rough, brown gravel, grey stopped, dark = no class yet) and turns red for 0.6 s on a
-detected pothole. The centre shows "hold still" until the gyro bias locks (the board
-must be still for ~1.3 s), then an arrow and the heading in degrees, clockwise from
-the direction at the lock or the last reset. Top: the class name (`NO MODEL` until
-`src/model.h` is trained). Bottom: BLE (`adv`, `conn`, `live`), the label, and the
-number of detected potholes. While the phone app sends directions, the centre shows
-Maps' turn arrow, the distance and the instruction instead of the heading; the heading
-comes back when navigation ends or after 15 s without a message.
+**Display** (spec section 3): the thin outer ring is the road class (mint smooth, amber
+rough, tan gravel, grey stopped, dark = no class yet) and turns red for 0.6 s on a
+detected pothole. Top: the class name in its colour. Until `src/model.h` is trained on
+rides, imu_ml's four desk states stand in for the road states (`src/gesture.c`): STILL
+grey, HANDHELD mint, CIRCLE amber, SHAKE tan. The centre shows "hold still" until the gyro bias locks (the board must be
+still for ~1.3 s), then a chevron pointing the heading, clockwise from the direction at
+the lock or the last reset, with the degrees below. Bottom, alerts only: a grey
+Bluetooth icon when no phone is connected, and a warning sign with the number of detected
+potholes once there are any (the label is on the LED). While the phone app sends
+directions, the screen shows Maps' turn arrow, the distance (number large, unit small)
+and the instruction, and the ring counts down to the turn: over the last 500 m (or the
+whole leg, if shorter) its coloured part shrinks towards the top. The heading view comes
+back when navigation ends or after 15 s without a message. When the app ends a route,
+the centre shows **RIDE TIME** for a minute: the time moving (h:mm) from the route's first
+direction to its end.
+
+A known pothole ahead, sent by the app, shows as an amber pill with its distance, over the
+instruction or the degrees (spec section 11). A hit that looks like a wheelie landing
+doesn't count as a pothole (`landings` in the status line, `# detected landing` in the
+stream).
+
+**Preview on the PC** (no board or display): `python tools/ui_preview/render.py` builds
+the firmware's `src/ui.c` with LVGL from the SDK (host clang, as for `test_parity.py`)
+and renders each screen to `build_preview/out/*.png` and `sheet.png`.
 
 The USB console prints a status line every second, for example:
 
 ```
 # imu 20800 samples, 208.45 Hz, fetch errors 0 | label smooth, markers 3 | ble streaming,
   payload 244 B, interval 30000 us, phy 1, ll 251 B | packets 2900, send errors 0, queue drops 0
-  | nav locked, heading 87 deg, no model, potholes 1, turns 2, proc drops 0 | cpu 10.1%
-  | directions on '120 m', images 2, msgs 41, bad 0
+  | nav locked, heading 87 deg, handheld, potholes 1, landings 0, turns 2, proc drops 0 | cpu 10.1%
+  | directions on '120 m', images 2, msgs 41, bad 0 | ride 1512 s
+  | app listening, hazard -1 m
 ```
 
 `payload` is bytes per notification (ATT MTU − 3), `phy 2` is the 2 Mbit/s radio mode,
@@ -78,7 +96,9 @@ behind by more than ~2.5 s; `proc drops` samples the processing fell behind on (
 stay 0). `cpu` is the share of the last second the threads were busy (interrupt time that
 lands while the CPU idles counts as idle, so it reads a little low). `directions`: on
 while the app sends them, the distance as sent, images completed, messages received, and
-`bad` ones (malformed or out of order; should stay 0).
+`bad` ones (malformed or out of order; should stay 0). `ride`: seconds moving (heading
+locked, not stopped) since the current or last route's first direction. `app`: whether
+Road Nav receives the road channel; `hazard`: metres to the pothole it warned about.
 
 ## Stream format
 
@@ -163,6 +183,7 @@ the C, so the firmware can be checked against it.
 | `split.py` | labelled segments (2 s trimmed at each label change) and pothole events |
 | `train.py` | stopped detector, road classifier, pothole threshold → `src/model.h` |
 | `test_pipeline.py` | stage 4 check on synthetic rides: `python ml/test_pipeline.py` |
+| `test_lift.py` | the wheelie check on simulated rides and the stand-in states on imu_ml's recordings, both on the firmware's C: `python ml/test_lift.py` (~30 s) |
 | `test_parity.py` | stage 5 check: builds `src/{monitor,mekf,features}.c` + the SDK's CMSIS-DSP with clang for the PC (`tests/parity_main.c`) and compares C with Python sample by sample: `python ml/test_parity.py` |
 
 **After rides** (one phone log per ride, in e.g. `rides/`):

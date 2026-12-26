@@ -9,11 +9,14 @@
  *   proc_thread: monitor_step() per sample (src/monitor.c): features, MEKF,
  *     heading, turn events, stopped, potholes, road class. Detections go into
  *     the stream as markers: "locked", "turn left|right", "detected pothole",
- *     "class smooth|rough|gravel|stopped", "heading reset".
+ *     "detected landing" (a wheelie's, src/lift.c), "class smooth|rough|gravel|
+ *     stopped", "heading reset". Until a road model is trained, src/gesture.c's
+ *     desk states stand in for the class ("state still", ...).
  *   ble_stream's tx_thread.
  *   main(): RGB LED, display (5 Hz), USB status line once a second.
  * Directions from the phone app arrive in the Bluetooth RX thread (src/nav.c,
- * spec section 10) and replace the heading on the display while they last.
+ * spec section 10) and replace the heading on the display while they last. The
+ * app gets the road state and every hit back, for its pothole map (section 11).
  *
  * Button A, short press: cycle the label off -> smooth -> rough -> gravel ->
  *   off and send "# label <name>". Held 1.5 s: heading reset to 0 (cyan flash).
@@ -35,6 +38,8 @@
 #include <zephyr/sys/printk.h>
 
 #include "ble_stream.h"
+#include "gesture.h"
+#include "lift.h"
 #include "monitor.h"
 #include "nav.h"
 #include "ui.h"
@@ -48,6 +53,9 @@
 #define PROC_QUEUE_LEN 64     /* 0.3 s at 208 Hz */
 #define FLASH_MS 300          /* LED flash for a button action */
 #define POTHOLE_FLASH_MS 600  /* display ring red after a detected pothole */
+#define PEAK_SAMPLES 21       /* a hit's peak is taken over 0.1 s from its detection */
+#define RIDE_TIME_MS 60000    /* ride time shown after the app ends a route */
+#define ROUTE_LOST_MS 600000  /* no directions this long: the route is over, no ride time */
 
 enum { RED = 1, GREEN = 2, BLUE = 4, YELLOW = RED | GREEN, MAGENTA = RED | BLUE,
        CYAN = GREEN | BLUE, WHITE = 7 };
@@ -55,11 +63,13 @@ enum { RED = 1, GREEN = 2, BLUE = 4, YELLOW = RED | GREEN, MAGENTA = RED | BLUE,
 /* Field labels, cycled by button A. The marker text is sent as "# <text>". */
 static const char *const label_mark[] = {"label off", "label smooth", "label rough",
 					 "label gravel"};
-static const char *const label_name[] = {"off", "smooth", "rough", "gravel"};
 static const uint8_t label_colour[] = {BLUE, GREEN, YELLOW, MAGENTA};
 /* Display state markers: the 3 road classes (ml/split.py order), then stopped */
 static const char *const class_mark[] = {"class smooth", "class rough", "class gravel",
 					 "class stopped"};
+/* The same for the desk stand-in states (src/gesture.h order) */
+static const char *const state_mark[] = {"state circle", "state handheld", "state shake",
+					 "state still"};
 
 static atomic_t label;           /* index into label_mark */
 static atomic_t markers;         /* button presses sent as markers */
@@ -87,13 +97,15 @@ K_MSGQ_DEFINE(proc_q, sizeof(struct sample), PROC_QUEUE_LEN, 4);
 struct nav_status {
 	bool locked, stopped;
 	float psi;                 /* rad, counter-clockwise */
-	int shown;                 /* road class on the display, -1 none */
-	uint32_t potholes, turns;
+	int shown;                 /* road class (or desk state) on the display, -1 none */
+	uint32_t potholes, landings, turns;
 	uint32_t pothole_ms;       /* k_uptime_get_32() of the last detection */
 };
 static struct nav_status status = {.shown = -1};
 static struct k_spinlock status_lock;
 static struct monitor mon;
+static struct lift lift;
+static struct gesture gest;
 
 static void show_colour(uint8_t c)
 {
@@ -169,7 +181,11 @@ static void proc_thread(void *p1, void *p2, void *p3)
 	struct sample s;
 	struct monitor_out out;
 	uint32_t centi = 0;
-	int ring = -1; /* last class marker sent: 0-2 class, 3 stopped */
+	int ring = -1; /* last class marker sent: 0-2 class, 3 stopped; or desk state */
+	int peak_left = 0;       /* samples until a hit is complete */
+	float peak = 0.0f;
+	uint8_t hit_kind = ROAD_POTHOLE;
+	uint32_t hit_ms = 0;
 
 	ARG_UNUSED(p1);
 	ARG_UNUSED(p2);
@@ -178,6 +194,7 @@ static void proc_thread(void *p1, void *p2, void *p3)
 		printk("# ERROR: FFT init failed: no processing\n");
 		return;
 	}
+	gesture_init(&gest);
 	while (1) {
 		float acc[3], gyr[3];
 
@@ -203,9 +220,30 @@ static void proc_thread(void *p1, void *p2, void *p3)
 			ble_stream_mark(out.turn > 0 ? "turn left" : "turn right");
 		}
 		if (out.flags & FEAT_POTHOLE) {
-			ble_stream_mark("detected pothole");
+			hit_kind = lift_landing(&lift, &mon.nav) ? ROAD_LANDING : ROAD_POTHOLE;
+			ble_stream_mark(hit_kind == ROAD_LANDING ? "detected landing"
+								 : "detected pothole");
+			hit_ms = k_uptime_get_32();
+			peak = 0.0f;
+			peak_left = PEAK_SAMPLES;
 		}
-		if (out.flags & FEAT_WINDOW) {
+		if (peak_left > 0) {
+			peak = fmaxf(peak, fabsf(mon.ft.hp[(mon.ft.head + FEAT_N - 1) % FEAT_N]));
+			if (--peak_left == 0) {
+				road_hit(hit_kind, hit_ms, peak);
+			}
+		}
+		lift_push(&lift, &mon.nav, gyr);
+
+		int shown = mon.shown;
+
+		if (!features_have_model()) {
+			shown = gesture_push(&gest, acc, gyr);
+			if (shown >= 0 && shown != ring) {
+				ring = shown;
+				ble_stream_mark(state_mark[shown]);
+			}
+		} else if (out.flags & FEAT_WINDOW) {
 			int now = out.w.stopped ? 3 : mon.shown;
 
 			if (now >= 0 && now != ring) {
@@ -218,7 +256,7 @@ static void proc_thread(void *p1, void *p2, void *p3)
 
 		status.locked = mon.nav.locked;
 		status.psi = mon.nav.psi;
-		status.shown = mon.shown;
+		status.shown = shown;
 		if (out.flags & FEAT_WINDOW) {
 			status.stopped = out.w.stopped;
 		}
@@ -226,8 +264,12 @@ static void proc_thread(void *p1, void *p2, void *p3)
 			status.turns++;
 		}
 		if (out.flags & FEAT_POTHOLE) {
-			status.potholes++;
-			status.pothole_ms = k_uptime_get_32();
+			if (hit_kind == ROAD_LANDING) {
+				status.landings++;
+			} else {
+				status.potholes++;
+				status.pothole_ms = hit_ms;
+			}
 		}
 		k_spin_unlock(&status_lock, key);
 	}
@@ -255,6 +297,7 @@ static void on_key(struct input_event *evt, void *user_data)
 		flash(CYAN);
 	} else if (evt->code == INPUT_KEY_B) {
 		ble_stream_mark("pothole");
+		road_hit(ROAD_BUTTON, k_uptime_get_32(), 0.0f);
 		flash(WHITE);
 	} else {
 		return;
@@ -314,7 +357,9 @@ int main(void)
 	struct nav_status_view nv;
 	k_thread_runtime_stats_t rt, rt0 = {0};
 	uint32_t odr = 0, n0, cpu = 0;
-	int64_t t0;
+	int64_t t0, prev, route_ms = 0, ride_shown_until = 0, nav_seen = 0;
+	uint32_t ride_s = 0;  /* moving time of the last route that ended */
+	bool route = false;   /* from a route's first direction until the app ends it */
 	int err;
 
 	for (int i = 0; i < ARRAY_SIZE(leds); i++) {
@@ -329,6 +374,7 @@ int main(void)
 	bool display = ui_init() == 0;
 
 	t0 = k_uptime_get();
+	prev = t0;
 	n0 = n_samples;
 	for (uint32_t tick = 1;; tick++) {
 		k_msleep(100);
@@ -342,6 +388,30 @@ int main(void)
 
 		ns = status;
 		k_spin_unlock(&status_lock, key);
+
+		/* Ride time: moving (heading locked, not stopped) from a route's first direction
+		 * until the app ends it (0x03); the display then shows it for a minute. A link
+		 * timeout doesn't end the route, ROUTE_LOST_MS without directions does (no ride
+		 * time then: the app may have been killed).
+		 */
+		if (nv.on) {
+			if (!route) {
+				route = true;
+				route_ms = 0;
+			}
+			nav_seen = now;
+		}
+		if (route && ns.locked && !ns.stopped) {
+			route_ms += now - prev;
+		}
+		prev = now;
+		if (route && !nv.on && nv.ended) {
+			route = false;
+			ride_s = (uint32_t)(route_ms / 1000);
+			ride_shown_until = now + RIDE_TIME_MS;
+		} else if (route && now - nav_seen > ROUTE_LOST_MS) {
+			route = false;
+		}
 
 		/* wrap-safe: true while the flash end time is still ahead */
 		if ((int32_t)((uint32_t)atomic_get(&flash_until) - k_uptime_get_32()) > 0) {
@@ -358,18 +428,25 @@ int main(void)
 				.heading_deg = heading_deg(ns.psi),
 				.cls = ns.shown,
 				.have_model = features_have_model(),
-				.stopped = ns.stopped,
+				/* a desk state shows as it is, not as STOPPED */
+				.stopped = ns.stopped && features_have_model(),
 				.pothole_flash = ns.potholes > 0 &&
 						 k_uptime_get_32() - ns.pothole_ms < POTHOLE_FLASH_MS,
 				.ble = st.subscribed ? "live" : st.connected ? "conn" : "adv",
-				.label = label_name[l],
 				.potholes = ns.potholes,
+				.arrived = now < ride_shown_until,
+				.ride_s = ride_s,
+				.hazard_m = nv.hazard_m,
 				.nav = nv.on,
 			};
 
 			memcpy(u.nav_dist, nv.dist, sizeof(u.nav_dist));
 			ui_update(&u);
 		}
+
+		road_poll((features_have_model() ? ROAD_REAL_MODEL : 0) |
+				  (ns.stopped ? ROAD_STOPPED : 0) | (ns.locked ? ROAD_LOCKED : 0),
+			  ns.shown, ns.potholes);
 
 		if (tick % 10) {
 			continue; /* the rest once a second */
@@ -397,15 +474,18 @@ int main(void)
 		printk("# imu %u samples, %u.%02u Hz, fetch errors %u | %s, markers %u | ble %s, "
 		       "payload %u B, interval %u us, phy %u, ll %u B | packets %u, "
 		       "send errors %u, queue drops %u | nav %s, heading %d deg, %s, "
-		       "potholes %u, turns %u, proc drops %u | cpu %u.%u%% | "
-		       "directions %s '%s', images %u, msgs %u, bad %u\n",
+		       "potholes %u, landings %u, turns %u, proc drops %u | cpu %u.%u%% | "
+		       "directions %s '%s', images %u, msgs %u, bad %u | ride %u s | "
+		       "app %s, hazard %d m\n",
 		       n_samples, odr / 100, odr % 100, fetch_errors, label_mark[l],
 		       (unsigned int)atomic_get(&markers),
 		       st.subscribed ? "streaming" : st.connected ? "connected" : "advertising",
 		       st.payload_max, st.interval_us, st.tx_phy, st.tx_len, st.packets,
 		       st.send_errors, st.queue_drops, ns.locked ? "locked" : "hold still",
-		       (int)heading_deg(ns.psi), ns.stopped ? "stopped" : features_class_name(ns.shown),
-		       ns.potholes, ns.turns, proc_drops, cpu / 10, cpu % 10, nv.on ? "on" : "off",
-		       nv.dist, nv.images, nv.msgs, nv.bad);
+		       (int)heading_deg(ns.psi), !features_have_model() ? gesture_name(ns.shown)
+		       : ns.stopped ? "stopped" : features_class_name(ns.shown),
+		       ns.potholes, ns.landings, ns.turns, proc_drops, cpu / 10, cpu % 10, nv.on ? "on" : "off",
+		       nv.dist, nv.images, nv.msgs, nv.bad, (unsigned int)(route_ms / 1000),
+		       road_listening() ? "listening" : "not listening", nv.hazard_m);
 	}
 }

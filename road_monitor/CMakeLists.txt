@@ -13,4 +13,5 @@ find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})
 project(road_monitor)
 
 target_sources(app PRIVATE src/main.c src/ble_stream.c src/monitor.c src/mekf.c
-	       src/features.c src/ui.c src/nav.c src/nav_proto.c)
+	       src/features.c src/ui.c src/nav.c src/nav_proto.c
+	       src/lift.c src/gesture.c)

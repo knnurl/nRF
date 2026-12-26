@@ -260,10 +260,29 @@ not the whole shield (it also has touch, RTC, SD).
 
 ### UI
 
-- **Outer ring colour = road class:** green smooth, amber rough, brown gravel, grey stopped;
-  flashes red on a pothole.
-- **Centre:** heading arrow (0° = direction at start/reset) and degrees; "hold still" until bias locks.
-- **Status line:** BLE connected, recording label, pothole count.
+- **Outer ring colour = road class** (8 px): mint smooth, amber rough, tan gravel, grey
+  stopped, dark track = none yet; flashes red on a pothole. The class name sits at the top
+  in the same colour.
+- **Centre:** a filled chevron pointing the heading (0° = direction at start/reset) and
+  the degrees in grey below; "hold still" until bias locks.
+- **Status row, alerts only** (chosen from 4 rendered options): nothing while all is
+  well; a grey Bluetooth icon when no phone is connected; a warning sign and count once
+  potholes were detected. The recording label stays on the LED. (The old "BLE live |
+  smooth | P 2" text line ran into the ring.)
+- **Nav view** (section 10): Maps' arrow, the distance in Montserrat 48 with the unit in
+  20, the instruction image; class name and status row hidden. **Distance graphic:** the
+  ring counts down to the turn: dark track, with the class colour shrinking towards the
+  top over the last 500 m (or the whole leg if shorter). The board reads metres from the
+  distance text (`nav_distance_m`: m, km, ft, yd, mi; "1,2 km" too); a new leg starts
+  with a new arrow or when the distance jumps up. Chosen from three rendered options (an
+  arc inside the ring and a 5-segment bar were the others).
+- **Ride time:** moving time (heading locked, not stopped) from a route's first direction
+  until the app ends it (`0x03`); then the centre shows RIDE TIME h:mm for 60 s. A link
+  timeout doesn't end the route; 10 min without directions does, with no ride time (the
+  app may have been killed). The board can't tell arrival from a cancelled route.
+- **Redesign 2026-12-26**, judged on PC renders (`tools/ui_preview/render.py`: the real
+  `ui.c` on LVGL 9.5 built with host clang), not on the display yet. Fonts 14, 20 and 48:
+  550 KB flash in all.
 
 ### Troubleshooting
 
@@ -453,6 +472,7 @@ message of at most ATT MTU − 3 bytes (244 at MTU 247). Numbers are little-endi
 | `0x01` distance | `01`, then 1–16 B of ASCII | distance to the next turn, shown as sent (`"120 m"`); the app replaces non-ASCII characters with `?` |
 | `0x02` image chunk | `02`, slot, id, w, h, offset (u16), then pixels | slot 0 = arrow (w, h ≤ 80), slot 1 = instruction text (w ≤ 144, h ≤ 32); pixels are 8-bit alpha (0 = background, 255 = full colour), row by row, w·h bytes per image |
 | `0x03` end | `03` | navigation ended: back to the heading view |
+| `0x04` hazard | `04`, metres (u16) | a known pothole ahead (section 11); `FFFF` = none; ends by itself 4 s after the last one; independent of navigation |
 
 - Offset 0 starts an image. Each later chunk must have the same slot, id, w and h, and
   start exactly where the previous chunk ended; otherwise the board drops that image and
@@ -491,6 +511,54 @@ app) and adds phone GPS fixes to it. That gives a pothole map, and an absolute h
   device risks. They're in [ANDROID_APP_FIXES_PROMPT.md](ANDROID_APP_FIXES_PROMPT.md),
   the follow-up for Gemini. One of them comes from the first prompt's own image rule: a
   white arrow on a transparent background could be inverted to nothing.
+
+## 11. Pothole map, warnings and council reports (2026-12-26)
+
+**Goal:** a map of the potholes on the user's rides; an optional warning before a known
+one; an optional report to the council, with locations.
+
+```
+board: hit > 2 g ─► wheelie check ─► notify {kind, age, peak} ─► phone: place on GPS track
+   ▲                                                              ├─► merge into spots (the map)
+   └── 0x04 "pothole in 40 m" ◄── spot ahead on the GPS course ◄──┤
+                                                                  └─► the user reviews ─► council
+```
+
+| Decision | Choice | Why |
+|---|---|---|
+| Who does what | The board detects; the phone locates, stores, warns and reports | the board has no GPS; the phone already runs Road Nav during rides |
+| Position | The phone keeps its last minutes of GPS fixes and interpolates at (receive time − age); for button B, 1 s earlier | hits wait in the board's queue (32) while disconnected; phone GPS is good to ~3–5 m |
+| One pothole or two | Hits within ~8 m (or the GPS accuracy, if worse) are one spot | repeat passes land a few metres apart |
+| Real pothole? | **Confirmed** after hits on 2 separate rides, or a button B press; otherwise only a candidate. Several clean passes mark it as possibly repaired | one hit can be a kerb, a drain cover (Boston's Street Bump found those most often) or a wheelie; combining passes is what the literature recommends |
+| Warning | Off by default; confirmed spots only, within 30° of the GPS course and ~5 s ahead (20–60 m) | early enough to steer, late enough to matter |
+| Council | **FixMyStreet**, one report per spot, started by the user: it routes to the right council anywhere in the UK. Its documented `POST /import` takes lat/lon, subject, text, photo, name and email, and emails the user a link to check and submit. Also: share the reviewed list as a file (GeoJSON/CSV) | nothing reaches a council without a person checking it; its rules forbid flooding, so no bulk sending. Its Open311 API is read-only |
+| Collective map | First: all of one user's rides. Several users: merge exported files; a shared server only if that proves useful | a server means accounts, location data protection and moderation |
+| Privacy | Location only while forwarding runs; everything stays on the phone until exported or reported; only the spots are shared, never the ride's track | ride tracks show home and habits |
+| Stand-in states | The board flags them (no `ROAD_REAL_MODEL`): the app must never report a road class without that flag | SHAKE is not a road condition |
+
+### Road channel (board → app)
+
+Characteristic `96380003-d9a3-4efa-ab9b-09316d025c94` (notify) in the nav service, little-endian:
+
+| Type | Bytes | Meaning |
+|---|---|---|
+| `0x81` state | `81`, flags, class, potholes (u16) | on change and every 10 s. Flags: 1 = real road model, 2 = stopped, 4 = heading locked. Class: 0 smooth, 1 rough, 2 gravel; without flag 1: 0 circle, 1 handheld, 2 shake, 3 still; `FF` none |
+| `0x82` hit | `82`, kind, seq (u16), age ms (u32), peak 0.01 g (u16) | kind 0 pothole, 1 button B, 2 wheelie landing (kept, not mapped). A gap in seq = a lost hit |
+
+**Wheelie check** (`src/lift.c`): a hit is a landing when the bike was tilting faster than
+70°/s within 0.1 s before it **and** 10° or more of tilt was undone in the last second. On
+simulated rides (`ml/test_lift.py`, any mounting angle): 28/28 landings recognised; 0 of
+143 potholes mistaken (straight, in and after corners, after a wheelie, rocking ±8°).
+Needs checking with real wheelies.
+
+### Steps
+
+| # | Work | Verified by |
+|---|---|---|
+| 7a | Board: road channel, wheelie check, `0x04` warning on the display. **Built and flashed 2026-12-26** | host tests pass; over the air: `tools/road_check.py` (not run yet: the PC's Bluetooth was off) |
+| 7b | App: location, hit placement, spots, list and map file export | JVM tests on synthetic tracks; one ride past a known pothole, twice |
+| 7c | App: warning toggle | JVM tests; the display counts down on the second pass |
+| 7d | App: council report from the review list | one real report, checked in FixMyStreet's email before submitting |
 
 ## Review log
 

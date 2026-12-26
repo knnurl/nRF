@@ -273,6 +273,61 @@ int main(void)
 	send_image(NAV_ARROW, 1, 80, 80, a1, 247);
 	CHECK(take(NAV_ARROW, a1, 80, 80));
 
+	/* ended: set by 0x03 (the app ended the route), not by a timeout; cleared by traffic */
+	reset();
+	send(d1, sizeof(d1));
+	CHECK(!rx.ended);
+	send(end, 1);
+	CHECK(rx.ended && !nav_rx_active(&rx, now));
+	send(d1, sizeof(d1));
+	CHECK(!rx.ended);
+	CHECK(!nav_rx_active(&rx, now + NAV_TIMEOUT_MS) && !rx.ended);
+
+	/* Hazard: on its own, with a timeout, without starting, extending or ending navigation */
+	reset();
+	uint8_t hz[] = {0x04, 0x2C, 0x01}, hz_none[] = {0x04, 0xFF, 0xFF}, hz_short[] = {0x04, 5};
+
+	CHECK(nav_rx_hazard(&rx, now) == -1);
+	CHECK(send(hz, 3) == 0 && nav_rx_hazard(&rx, now) == 300 && !nav_rx_active(&rx, now));
+	CHECK(nav_rx_hazard(&rx, now + NAV_HAZARD_MS - 1) == 300);
+	CHECK(nav_rx_hazard(&rx, now + NAV_HAZARD_MS) == -1);
+	CHECK(send(hz, 3) == 0 && send(hz_none, 3) == 0 && nav_rx_hazard(&rx, now) == -1);
+	CHECK(send(hz_short, 2) == -1 && rx.bad == 1);
+	send(d1, sizeof(d1));
+	now += NAV_TIMEOUT_MS - 1;
+	send(hz, 3);
+	CHECK(nav_rx_active(&rx, now) && !nav_rx_active(&rx, now + 1));
+	CHECK(nav_rx_hazard(&rx, now + 1) == 300); /* a link timeout of the route leaves it */
+
+	/* Road messages, byte for byte */
+	uint8_t st[ROAD_STATE_LEN], ht[ROAD_HIT_LEN];
+	const struct road_hit hit = {ROAD_LANDING, 0x0102, 0xFFFFFF00u, 345};
+	const uint8_t want_st[] = {0x81, 0x05, 2, 0x34, 0x12};
+	const uint8_t want_ht[] = {0x82, 2, 0x02, 0x01, 0x00, 0x03, 0x02, 0x00, 0x59, 0x01};
+
+	road_state_msg(st, ROAD_REAL_MODEL | ROAD_LOCKED, 2, 0x1234);
+	CHECK(memcmp(st, want_st, sizeof(st)) == 0);
+	road_state_msg(st, 0, -1, 0);
+	CHECK(st[2] == 0xFF);
+	road_hit_msg(ht, &hit, 0x00020200u); /* age 0x20300 ms, across the clock's wrap */
+	CHECK(memcmp(ht, want_ht, sizeof(ht)) == 0);
+
+	/* Distance text to metres, as Maps writes it (the app turns U+00A0 into a space) */
+	CHECK(nav_distance_m("120 m") == 120);
+	CHECK(nav_distance_m("0 m") == 0);
+	CHECK(nav_distance_m("1.2 km") == 1200);
+	CHECK(nav_distance_m("1,2 km") == 1200);
+	CHECK(nav_distance_m("15 km") == 15000);
+	CHECK(nav_distance_m("0.3 mi") == 482);
+	CHECK(nav_distance_m("500 ft") == 152);
+	CHECK(nav_distance_m("50 yd") == 45);
+	CHECK(nav_distance_m("120m") == 120);
+	CHECK(nav_distance_m("") == -1);
+	CHECK(nav_distance_m("m") == -1);
+	CHECK(nav_distance_m("120 furlongs") == -1);
+	CHECK(nav_distance_m("Starting navigat") == -1);
+	CHECK(nav_distance_m("99999999999 m") == -1);
+
 	if (failures) {
 		printf("%d check(s) failed\n", failures);
 		return 1;

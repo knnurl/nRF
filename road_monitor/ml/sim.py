@@ -37,6 +37,8 @@ class Track:
         self.surface = []                  # name per sample, "" when stopped
         self.segments = []                 # (start, end, surface, v) for vibration
         self.potholes = []                 # sample index of the front impact
+        self.wheelies = []                 # (start, rise, hold, drop samples, degrees)
+        self.rock_deg = 2.0                # roll rocking while pedalling
         self.stops = []                    # (start, end) sample indices
 
     @property
@@ -85,6 +87,12 @@ class Track:
         self.potholes.append(self.n + self._k(after_s))
         return self
 
+    def wheelie(self, after_s=0.0, deg=25.0, rise_s=0.5, hold_s=1.0, drop_s=0.35):
+        """Front wheel up, held, dropped; the landing hits at the end of the drop."""
+        self.wheelies.append((self.n + self._k(after_s), self._k(rise_s), self._k(hold_s),
+                              self._k(drop_s), deg))
+        return self
+
 
 def _bandnoise(rng, k, rms, lo, hi, odr):
     lo, hi = max(lo, 2.0), min(hi, 0.45 * odr)
@@ -107,11 +115,18 @@ def simulate(track, mount=(20, -70, 35), bias=DESK_BIAS, bias_drift=(0, 0, 0), s
     pedal = np.concatenate([track.pedal, track.pedal[-1:]]).astype(float)
     still = (v1 == 0).astype(float)
     roll = -np.arctan(v1 * r1 / G)
-    roll += pedal * np.radians(2.0) * np.sin(2 * np.pi * CADENCE * t)
+    roll += pedal * np.radians(track.rock_deg) * np.sin(2 * np.pi * CADENCE * t)
     roll += np.concatenate([track.foot, track.foot[-1:]])
     sway = still * np.radians(0.2) * np.sin(2 * np.pi * 0.3 * t + rng.uniform(0, 6))
     roll += sway
     pitch = still * np.radians(0.1) * np.sin(2 * np.pi * 0.23 * t)
+    landings = []
+    for p, rise, hold, drop, deg in track.wheelies:          # nose up = negative pitch (y left)
+        up = np.concatenate([(1 - np.cos(np.pi * np.arange(rise) / rise)) / 2, np.ones(hold),
+                             1 - (np.arange(drop) / drop) ** 2])           # falls faster and faster
+        up = up[:max(n + 1 - p, 0)]
+        pitch[p:p + len(up)] -= np.radians(deg) * up
+        landings.append(p + rise + hold + drop)
     R = Rot.from_euler("ZXY", np.column_stack([yaw, roll, pitch]))       # R_world<-bike
 
     # gyro: rotation between consecutive attitudes; accel: specific force at each sample
@@ -150,6 +165,13 @@ def simulate(track, mount=(20, -70, 35), bias=DESK_BIAS, bias_drift=(0, 0, 0), s
             f_bike[k0:k0 + len(tt), 2] += amp * env * np.sin(2 * np.pi * 18 * tt)
             w_bike[k0:k0 + len(tt), 1] += gain * 0.8 * env * np.sin(2 * np.pi * 10 * tt)
 
+    rng_w = np.random.default_rng(seed + 777)                # own stream: other rides stay the same
+    for k0 in landings:
+        tt = np.arange(max(min(60, n - k0), 0)) * dt
+        env = np.exp(-tt / 0.04)
+        f_bike[k0:k0 + len(tt), 2] += rng_w.uniform(3.0, 5.0) * env * np.sin(2 * np.pi * 18 * tt)
+        w_bike[k0:k0 + len(tt), 1] += 0.8 * env * np.sin(2 * np.pi * 10 * tt)
+
     M = Rot.from_euler("xyz", mount, degrees=True)                       # R_bike<-board
     f_board = M.inv().apply(f_bike)
     w_board = M.inv().apply(w_bike)
@@ -162,7 +184,7 @@ def simulate(track, mount=(20, -70, 35), bias=DESK_BIAS, bias_drift=(0, 0, 0), s
         "up": (R[1:] * M).inv().apply([0, 0, 1]),     # board-frame up after each sample
         "yaw": yaw[1:],                               # heading after each sample, rad CCW
         "bias": b, "surface": np.array(track.surface), "potholes": np.array(track.potholes, int),
-        "potholes_rear": np.array(rear, int),
+        "potholes_rear": np.array(rear, int), "landings": np.array(landings, int),
         "stops": track.stops, "odr": odr, "f_bike": f_bike,
     }
     return raw.astype(np.int32), truth

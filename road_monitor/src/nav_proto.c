@@ -93,6 +93,13 @@ int nav_rx_msg(struct nav_rx *rx, const uint8_t *m, size_t len, uint32_t now_ms)
 		err = chunk(rx, m, len);
 	} else if (len == 1 && m[0] == 0x03) {
 		forget(rx);
+		rx->ended = true;
+		rx->msgs++;
+		return 0;
+	} else if (len == 3 && m[0] == 0x04) { /* doesn't touch navigation or its timeout */
+		rx->hazard_m = (uint16_t)(m[1] | m[2] << 8);
+		rx->hazard = rx->hazard_m != NAV_HAZARD_NONE;
+		rx->hazard_ms = now_ms;
 		rx->msgs++;
 		return 0;
 	}
@@ -102,6 +109,7 @@ int nav_rx_msg(struct nav_rx *rx, const uint8_t *m, size_t len, uint32_t now_ms)
 	}
 	rx->msgs++;
 	rx->on = true;
+	rx->ended = false;
 	rx->last_ms = now_ms;
 	return 0;
 }
@@ -128,4 +136,73 @@ bool nav_rx_take(struct nav_rx *rx, int slot, uint8_t *px, uint8_t *w, uint8_t *
 	s->shown = true;
 	s->shown_id = s->id;
 	return true;
+}
+
+int32_t nav_rx_hazard(struct nav_rx *rx, uint32_t now_ms)
+{
+	if (rx->hazard && now_ms - rx->hazard_ms >= NAV_HAZARD_MS) {
+		rx->hazard = false;
+	}
+	return rx->hazard ? rx->hazard_m : -1;
+}
+
+static void put16(uint8_t *p, uint32_t v)
+{
+	p[0] = (uint8_t)v;
+	p[1] = (uint8_t)(v >> 8);
+}
+
+void road_state_msg(uint8_t out[ROAD_STATE_LEN], uint8_t flags, int cls, uint32_t potholes)
+{
+	out[0] = 0x81;
+	out[1] = flags;
+	out[2] = cls < 0 ? 0xFF : (uint8_t)cls;
+	put16(out + 3, potholes);
+}
+
+void road_hit_msg(uint8_t out[ROAD_HIT_LEN], const struct road_hit *h, uint32_t now_ms)
+{
+	uint32_t age = now_ms - h->t_ms;
+
+	out[0] = 0x82;
+	out[1] = h->kind;
+	put16(out + 2, h->seq);
+	put16(out + 4, age);
+	put16(out + 6, age >> 16);
+	put16(out + 8, h->peak_cg);
+}
+
+int32_t nav_distance_m(const char *s)
+{
+	static const struct {
+		const char *unit;
+		int32_t mm; /* millimetres per unit */
+	} units[] = {{"m", 1000}, {"km", 1000000}, {"ft", 305}, {"yd", 914}, {"mi", 1609344}};
+	int64_t whole = 0, frac = 0, div = 1;
+	bool digits = false;
+
+	for (; *s >= '0' && *s <= '9'; s++, digits = true) {
+		whole = whole * 10 + (*s - '0');
+		if (whole > 100000) {
+			return -1;
+		}
+	}
+	if (*s == '.' || *s == ',') {
+		for (s++; *s >= '0' && *s <= '9'; s++, digits = true) {
+			if (div < 1000) {
+				frac = frac * 10 + (*s - '0');
+				div *= 10;
+			}
+		}
+	}
+	while (*s == ' ') {
+		s++;
+	}
+	for (size_t i = 0; digits && i < sizeof(units) / sizeof(units[0]); i++) {
+		if (strcmp(s, units[i].unit) == 0) {
+			/* thousandths of the unit * mm per unit / 1e6 = metres */
+			return (int32_t)((whole * 1000 + frac * 1000 / div) * units[i].mm / 1000000);
+		}
+	}
+	return -1;
 }
