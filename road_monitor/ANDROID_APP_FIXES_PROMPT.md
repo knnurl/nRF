@@ -58,11 +58,14 @@ else.
 5. **A failed service discovery leaves a dead link.** In `onServicesDiscovered` with a
    non-success status, and wherever `discoverServices()` returns false (the MTU
    callback, the MTU fallback):
-   - Call `gatt.disconnect()`, so autoConnect reconnects.
+   - Close the gatt and reconnect after ~1 s (the B5 path). Don't call
+     `disconnect()`: it also cancels autoConnect, so the link never comes back
+     (corrected in round 2 below).
    - Add a 10 s discovery timeout that does the same.
 6. **The write queue can stall forever.** If one `onCharacteristicWrite` never comes,
-   `inFlight` stays set. Add a 1 s watchdog per write that clears `inFlight`, counts a
-   failed write and pumps the queue.
+   `inFlight` stays set. Add a 1 s watchdog per write that closes the gatt and
+   reconnects. Android keeps the gatt "busy" until that callback arrives, so clearing
+   `inFlight` alone doesn't help (corrected in round 2 below).
 7. **A new route can start without images.** When navigation ends, `ForwardService` sends
    `0x03` (the board forgets its images) but keeps `lastArrowMask` and `lastTextMask`. A
    next route whose first arrow matches isn't sent for up to 30 s. On end:
@@ -174,3 +177,43 @@ Add `android/.gitignore`:
 - The project syncs and builds, and `./gradlew test` passes.
 - You list what changed per item (A1–E).
 - You list anything you couldn't do and why.
+
+---
+
+# Round 2 (paste separately, after round 1)
+
+A read-through of your round-1 changes found that two of my instructions were wrong about
+Android's GATT stack, plus three smaller issues. Fix exactly these; nothing else changes.
+
+1. **`BluetoothGatt.disconnect()` also cancels the autoConnect background connection**,
+   so after it the link never comes back. Add one helper in `BleLink`,
+   `resetLink(reason: String)`, which:
+   - logs the reason and calls `closeGattInternal()`;
+   - clears the queue and `inFlight`;
+   - removes the watchdog, busy-retry, discovery-timeout and MTU-fallback callbacks;
+   - posts `errorReconnectRunnable` after `ERROR_RECONNECT_DELAY_MS`.
+
+   Use it instead of `g.disconnect()` in `discoveryTimeoutRunnable`, in
+   `startServiceDiscovery` (`discoverServices()` returned false) and in
+   `onServicesDiscovered` (failure status).
+2. **The write watchdog can't recover a lost callback.** `BluetoothGatt` stays busy until
+   `onCharacteristicWrite` arrives, so every later write returns BUSY. In
+   `writeWatchdogRunnable`, count one failed write and call `resetLink("write timed out")`.
+   The reconnect's `onReady` resends the full state.
+3. **Late callbacks.** In `onCharacteristicWrite`:
+   - also `handler.removeCallbacks(busyRetryRunnable)`;
+   - do nothing (don't count it, don't call `onMessageWritten`) when `inFlight` is null.
+4. **`onWriteFailed` drops too much.** It removes every queued chunk with the failed
+   image's (slot, id), including a later full resend of that image, whose offset-0 chunk
+   would have repaired the board.
+   - Stop at the first queued chunk of that image with offset 0 (`bytes[5] == 0 &&
+     bytes[6] == 0`).
+   - Make this rule a pure function, and add a JVM test: chunks of the failed image are
+     removed up to the next offset-0 chunk of the same image; distance and end messages
+     and other images are never removed.
+5. **`CaptureStore` renders `RemoteViews` off the main thread**, which Android doesn't
+   support (views can need a Looper). Run `RemoteViews.apply`, measure and draw for
+   `contentView` and `bigContentView` on the main thread. Hand the resulting `Bitmap` to
+   the executor for hashing and PNG writing.
+
+**Done when:** it builds, `./gradlew test` passes, and you list what changed per item.

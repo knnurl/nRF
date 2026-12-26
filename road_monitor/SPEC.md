@@ -24,8 +24,10 @@ Bicycle road monitor on the XIAO nRF52840 Sense, IMU only (no GNSS):
   heading locks; CPU ~10% at rest without a phone. Not yet checked: the display, phone
   streaming, turns, potholes. No trained model yet.
 - Stage 6: 6b (board side) built and flashed, 467 KB flash, 140 KB RAM; its receiver
-  passes the host test. The app (milestones 1 and 2) is written by Gemini but not yet
-  built or run; no Maps capture (6a) yet.
+  passes the host test. The app (Gemini, plus two rounds of review fixes) compiles, passes
+  29 JVM tests and runs on the S24 (Android 14). Its test pattern reached the board:
+  MTU 247, 98 messages, 4 images, 0 bad, 0 processing drops; the board went back to the
+  heading view 15 s later. Not yet seen on the display; no Maps capture (6a) yet.
 
 ## 1. Bike-specific facts the design depends on
 
@@ -426,7 +428,7 @@ Google Maps (navigating) ─► ongoing notification
 | Decision | Choice | Why |
 |---|---|---|
 | Source | Maps' ongoing navigation notification, read by a `NotificationListenerService` | Maps has no public turn-by-turn API; Gadgetbridge and Chronos read the same notification |
-| Fields | **Pinned by the 6a captures on your phone.** Expected: title = distance to the next turn, text = instruction, sub-text = arrival time, large icon = turn arrow | Maps changes its layout; "Live Updates" on Android 16 already did (Gadgetbridge issue #5420) |
+| Fields | **Confirmed by the first 6a capture** (S24, Android 14, 2026-12-26; 3 routes started, no turns ridden yet): category `navigation` on every navigation post; title = distance (`"0 m"`, U+00A0 between number and unit); text = instruction; sub-text = `"39 min · 2.8 km · 23:52 ETA"`; large icon = arrow, 90×90 white on transparent. Maps first posts "Starting navigation…" with no arrow and no text: the parser skips posts without both | Maps changes its layout; "Live Updates" on Android 16 already did (Gadgetbridge issue #5420); this phone is on Android 14 |
 | Turn arrow | Forward Maps' own arrow image, not a recognised turn type: the phone scales it to ≤ 80×80 8-bit alpha (6.4 KB), sent only when it changes; the board draws it as an LVGL A8 image tinted with `image_recolor` (LVGL 9.5's software renderer blends A8 as a mask in the recolour colour) | covers every manoeuvre Maps has (roundabout exits, ferries); no icon table to keep up to date; no language parsing |
 | Instruction text | Rendered on the phone into an alpha image ≤ 144×32 (4.6 KB; fits inside the ring above the status line), one or two lines, sent only when it changes | Android's text engine handles any language and street name; the board's Montserrat fonts are ASCII-only (ş, ğ, ı would show as boxes) |
 | Distance | Short text (`"120 m"`, `"1,2 km"`), Montserrat 28 | changes every few seconds, so it must stay small; digits and units are ASCII in English and Turkish |
