@@ -76,9 +76,12 @@ how to test it on the phone. Don't start Milestone 2 until I ask.
      - `AlphaImage(w, h, alpha: ByteArray)`: one byte per pixel, 0 = background,
        255 = full colour, row by row.
    - `toAlphaMask(src, outW = 80, outH = 80)`:
-     - Any pixel with alpha < 250 → mask = alpha.
-     - Otherwise → mask = luminance (0.299R + 0.587G + 0.114B), inverted if the mean
-       luminance is > 128 (dark arrow on a light background).
+     - Icon on a transparent background (≥ 5 % of pixels with alpha < 250) → mask =
+       alpha × L / 255. L = luminance (0.299R + 0.587G + 0.114B) for a light icon (the
+       opaque pixels' mean luminance ≥ 128), else 255 − luminance. White stays bright and
+       grey parts stay dimmer.
+     - Opaque image → mask = luminance, inverted if the mean luminance is > 128 (dark
+       arrow on a light background).
      - Crop to the bounding box of mask > 16.
      - Scale to fit outW×outH keeping the aspect ratio (area-average when shrinking,
        bilinear when enlarging).

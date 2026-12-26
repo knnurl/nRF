@@ -485,6 +485,10 @@ app) and adds phone GPS fixes to it. That gives a pothole map, and an absolute h
 - The app is built in Android Studio with Gemini from
   [ANDROID_APP_PROMPT.md](ANDROID_APP_PROMPT.md), in `road_monitor/android/`. Gemini's
   code gets the same checks as ours: the protocol tests in the prompt, then the 6a capture.
+  A read-through review of milestones 1 and 2 (2026-12-26) found 9 bugs and several
+  device risks. They're in [ANDROID_APP_FIXES_PROMPT.md](ANDROID_APP_FIXES_PROMPT.md),
+  the follow-up for Gemini. One of them comes from the first prompt's own image rule: a
+  white arrow on a transparent background could be inverted to nothing.
 
 ## Review log
 
