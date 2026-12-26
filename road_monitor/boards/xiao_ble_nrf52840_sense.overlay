@@ -1,0 +1,21 @@
+/*
+ * Start the IMU driver from main() instead of at boot: the LSM6DS3TR-C's first
+ * I2C transfer after boot hangs, and a failed init can't be retried
+ * (imu_ml README, Gotchas). main() waits for WHO_AM_I, then calls device_init().
+ */
+&lsm6ds3tr_c {
+	zephyr,deferred-init;
+};
+
+/*
+ * Power rails set here, so the result is the same whether or not the SDK's
+ * xiao_ble_nrf52840_sense.dts still carries its 3 local edits (spec section 9):
+ * the IMU rail stays on, the microphone rail stays off.
+ */
+&{/lsm6ds3tr-c-en} {
+	regulator-always-on;
+};
+
+&{/msm261d3526hicpm-c-en} {
+	/delete-property/ regulator-always-on;
+};
