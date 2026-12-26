@@ -9,3 +9,6 @@
 build*.log
 .worklog.md
 __pycache__/
+
+# Maps captures from the phone app: street names near home (spec section 10)
+captures/
