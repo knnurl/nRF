@@ -136,11 +136,14 @@ def simulate(track, mount=(20, -70, 35), bias=DESK_BIAS, bias_drift=(0, 0, 0), s
             0.2 * _bandnoise(rng, k, rms * s, lo * s, hi * s, odr),
             0.2 * _bandnoise(rng, k, rms * s, lo * s, hi * s, odr),
             0.05 * _bandnoise(rng, k, rms * s, lo * s, hi * s, odr)])
+    rear = []
     for p in track.potholes:
-        for delay, gain in ((0.0, 1.0), (1.0 / max(v[min(p, n - 1)], 1.0), 0.7)):
+        for delay, gain in ((0.0, 1.0), (1.0 / max(v[min(p, n - 1)], 1.0), 0.7)):  # 1 m wheelbase
             k0 = p + int(round(delay * odr))
             if k0 >= n:
                 continue
+            if delay:
+                rear.append(k0)
             tt = np.arange(min(60, n - k0)) * dt
             env = np.exp(-tt / 0.04)
             amp = gain * rng.uniform(3.0, 5.0)
@@ -159,6 +162,56 @@ def simulate(track, mount=(20, -70, 35), bias=DESK_BIAS, bias_drift=(0, 0, 0), s
         "up": (R[1:] * M).inv().apply([0, 0, 1]),     # board-frame up after each sample
         "yaw": yaw[1:],                               # heading after each sample, rad CCW
         "bias": b, "surface": np.array(track.surface), "potholes": np.array(track.potholes, int),
+        "potholes_rear": np.array(rear, int),
         "stops": track.stops, "odr": odr, "f_bike": f_bike,
     }
     return raw.astype(np.int32), truth
+
+
+LABELS = ("off", "smooth", "rough", "gravel")       # button A's cycle
+
+
+def synth_ride(seed, minutes=5.0):
+    """A labelled ride: surfaces at random speeds, turns, potholes, stops, button presses.
+
+    Returns raw (n, 6), markers [(sample index, text)], first logged sample (the phone
+    subscribes a few seconds after power-on) and truth (as simulate, plus "moving").
+    """
+    rng = np.random.default_rng(seed)
+    tr = Track().still(6)                     # power-on, board still
+    presses, label = [], 0
+    order = []
+    while tr.n < minutes * 60 * tr.odr:
+        if not order:
+            order = list(rng.permutation(["smooth", "rough", "gravel"]))
+        surface = order.pop()
+        v = float(rng.uniform(4, 9))
+        t_change = tr.n / tr.odr
+        target = LABELS.index(surface)
+        lag = rng.uniform(0.5, 2.0)
+        for k in range((target - label) % 4):     # e.g. gravel -> off -> smooth
+            presses.append((t_change + lag + 0.4 * k, "label " + LABELS[(label + k + 1) % 4]))
+        label = target
+        v0 = tr.v[-1] if tr.v else 0.0
+        tr.ramp(3, v0, v, surface)
+        seg_end = tr.n / tr.odr + rng.uniform(35, 60)
+        while tr.n / tr.odr < seg_end:
+            piece = rng.uniform(4, 10)
+            if rng.random() < 0.3:
+                tr.turn(rng.choice([-90, 90, 60, -60]), 4, v, surface)
+            elif surface != "gravel" and rng.random() < 0.5:
+                at = rng.uniform(1, piece - 1)
+                tr.pothole(at)
+                presses.append((tr.n / tr.odr + at + rng.uniform(0.5, 1.5), "pothole"))
+                tr.ride(piece, v, surface)
+            else:
+                tr.ride(piece, v, surface)
+        if rng.random() < 0.4:                    # stop, then pull away on the same surface
+            tr.ramp(4, v, 0, surface).still(rng.uniform(8, 15), foot_lean_deg=3).ramp(3, 0, v, surface)
+    tr.ramp(4, tr.v[-1], 0, tr.surface[-1]).still(5)
+    mount = rng.uniform(-180, 180, 3)
+    bias = np.array(DESK_BIAS) + rng.normal(0, 0.005, 3)
+    raw, truth = simulate(tr, mount=mount, bias=bias, seed=seed + 1000)
+    truth["moving"] = np.array(tr.v) > 0
+    markers = [(int(round(t * tr.odr)), text) for t, text in presses if t * tr.odr < tr.n]
+    return raw, markers, int(rng.uniform(1, 4) * tr.odr), truth

@@ -91,8 +91,23 @@ the C, so the firmware can be checked against it.
 | `features.py` | road features per 1.23 s window, stopped and pothole detectors |
 | `mekf.py` | MEKF (attitude + gyro bias), stillness lock, gated accel updates, ZARU, heading, turn events |
 | `monitor.py` | the firmware's per-sample step in Python (twin of `src/monitor.c`) |
-| `sim.py` | synthetic bike IMU data with known truth |
+| `sim.py` | synthetic bike IMU data with known truth, and whole labelled rides |
 | `test_mekf.py` | stage 1 check: `python ml/test_mekf.py` |
+| `ridelog.py` | reads a phone log; reports lost samples, gaps, rate, labels, presses |
+| `split.py` | labelled segments (2 s trimmed at each label change) and pothole events |
+| `train.py` | stopped detector, road classifier, pothole threshold → `src/model.h` |
+| `test_pipeline.py` | stage 4 check on synthetic rides: `python ml/test_pipeline.py` |
+
+**After rides** (one phone log per ride, in e.g. `rides/`):
+```
+python ml/ridelog.py rides/*.txt                 # lost samples, rate, labels per ride
+python ml/split.py rides/ride1.txt               # where the labelled segments and potholes are
+python ml/train.py rides/*.txt --compare         # train; writes src/model.h
+```
+`train.py` reports leave-one-ride-out accuracy (needs ≥ 2 labelled rides), the confusion
+matrix, the stopped thresholds and the pothole detector's precision/recall. `--compare`
+tries both road signals (`|a|` and the 3-axis sum) and keeps the better one. Rebuild the
+firmware after `src/model.h` changes.
 
 `test_mekf.py` runs the spec's scenarios (still, 90° turns, 0.5 g braking, a 20° banked
 turn, gravel, stops with ZARU, power-on while riding, a slow U-turn, heading reset) with
