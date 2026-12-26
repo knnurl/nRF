@@ -6,6 +6,8 @@ Bicycle road monitor on the XIAO nRF52840 Sense, IMU only (no GNSS):
 - **Heading:** relative heading and turn events from an MEKF (gyro + accel + gyro bias).
 - **Display:** GC9A01 1.28" round 240×240 TFT shows heading, road class and recording status.
 - **Data capture:** raw IMU streamed over BLE (Nordic UART Service) to a phone app.
+- **Navigation (stage 6):** Google Maps turn-by-turn shown on the display, forwarded by a
+  small Android app of ours (section 10).
 
 `imu_ml` stays untouched as the gesture example.
 
@@ -17,8 +19,13 @@ Bicycle road monitor on the XIAO nRF52840 Sense, IMU only (no GNSS):
   `stage3-logger`.
 - Stage 4: the pipeline is built and passes end to end on synthetic rides; no real
   rides yet.
-- Stage 5: the firmware is built (465 KB flash, 118 KB RAM) and its C matches the Python
-  sample by sample on the PC; not yet run on the board, and no trained model yet.
+- Stage 5: the firmware's C matches the Python sample by sample on the PC. First run on
+  the board 2026-12-26 (with stage 6b): 208.5 Hz, 0 fetch errors, 0 processing drops,
+  heading locks; CPU ~10% at rest without a phone. Not yet checked: the display, phone
+  streaming, turns, potholes. No trained model yet.
+- Stage 6: 6b (board side) built and flashed, 467 KB flash, 140 KB RAM; its receiver
+  passes the host test. The app (milestones 1 and 2) is written by Gemini but not yet
+  built or run; no Maps capture (6a) yet.
 
 ## 1. Bike-specific facts the design depends on
 
@@ -240,6 +247,14 @@ not the whole shield (it also has touch, RTC, SD).
 - **RAM:** a full framebuffer would be 115 KB of 256 KB. Use LVGL partial buffers (1/10 screen ≈ 11.5 KB).
 - **Sunlight:** TFT is hard to read in direct sun; design for big shapes/colours, not small text.
 - **Power:** backlight always on; current measured in stage 2.
+- **Battery (2026-12-26):** a 1S LiPo, 802030 (~8 × 20 × 30 mm, typically 400 mAh; check
+  the label), soldered to the XIAO's BAT+/BAT− pads. Use a cell with a protection board:
+  the XIAO's charger (BQ25101) has no low-voltage cut-off and the firmware never sleeps.
+  A slide switch in BAT+ turns the board off (USB then charges only with it on). Charge
+  current is the default 50 mA (~8 h from empty); P0.13 low would give 100 mA. The
+  overlay holds VBAT_ENABLE (P0.14) low, as Seeed asks while a cell is connected; that
+  also puts battery/3 on P0.31 for a level reading later. Runtime estimate 10–20 h with
+  the display, to be replaced by a measurement.
 
 ### UI
 
@@ -348,6 +363,7 @@ the local SDK edit does (see section 9).
 | 3 | **Logger:** `road_monitor` with ~208 Hz pulsed DRDY, Kconfig ranges/ODR, measured rate, BLE NUS (MTU-sized packets + seq + rate header), buttons, label markers, label on the RGB LED, USB serial; **built on the clean SDK** (section 9) | sample counter stable at the measured rate; BLE seq has no gaps; markers present; IMU still powers up without the SDK edits | 1 |
 | 4 | Ride and record (labelled). In Python: confirm the pedalling spectrum, choose the road signal, re-run `mekf.py` on real braking and turns, train road classes + stopped gate + pothole detector | held-out test **by ride**; pothole look-back alignment checked; gate holds on real braking and turns | 0 |
 | 5 | `road_monitor` full: `src/mekf.c`, features, classifier, pothole detector, display | float32 replay == Python; "rotate 90° on desk" test; live check on a known route | 1–2 |
+| 6 | Google Maps directions on the display: Android app + board nav service (section 10) | 6a–6c in section 10 | 1 |
 
 Collecting rides is the slowest step and needs only the logger, because the MEKF and the
 features run in Python on the raw data. So the logger comes before any on-board MEKF, and
@@ -389,6 +405,86 @@ braking and banked-turn scenarios. Starting point: section 1, fact 2.
 - **Broken UF2 runner snippet** in Blinky, l2_e2, lsm6dsl, imu_test, imu_ml, tflm_hello:
   their `runners.yaml` says `nrfutil`, so `west flash` would fail. Manual UF2 copying is
   unaffected. **Fixed** (2026-12-26) with the one-line unconditional form above.
+
+## 10. Stage 6: Google Maps directions on the display (plan, 2026-12-26)
+
+Google Maps does the routing on the phone. A small Android app of ours reads Maps'
+navigation notification and writes the next instruction to the board over the existing
+BLE link. The display's centre shows it; the ring (road class, pothole flash), class name
+and status line stay. Android only: iOS doesn't let apps read other apps' notifications.
+Gadgetbridge isn't used; it reads the same notification, but only feeds the watches it
+knows.
+
+```
+Google Maps (navigating) ─► ongoing notification
+  └─► app: NotificationListenerService ─► foreground service ─► BLE write
+        └─► board: nav GATT service ─► staging buffer ─► main loop (5 Hz) ─► LVGL nav view
+```
+
+### Key decisions (proposed)
+
+| Decision | Choice | Why |
+|---|---|---|
+| Source | Maps' ongoing navigation notification, read by a `NotificationListenerService` | Maps has no public turn-by-turn API; Gadgetbridge and Chronos read the same notification |
+| Fields | **Pinned by the 6a captures on your phone.** Expected: title = distance to the next turn, text = instruction, sub-text = arrival time, large icon = turn arrow | Maps changes its layout; "Live Updates" on Android 16 already did (Gadgetbridge issue #5420) |
+| Turn arrow | Forward Maps' own arrow image, not a recognised turn type: the phone scales it to ≤ 80×80 8-bit alpha (6.4 KB), sent only when it changes; the board draws it as an LVGL A8 image tinted with `image_recolor` (LVGL 9.5's software renderer blends A8 as a mask in the recolour colour) | covers every manoeuvre Maps has (roundabout exits, ferries); no icon table to keep up to date; no language parsing |
+| Instruction text | Rendered on the phone into an alpha image ≤ 144×32 (4.6 KB; fits inside the ring above the status line), one or two lines, sent only when it changes | Android's text engine handles any language and street name; the board's Montserrat fonts are ASCII-only (ş, ğ, ı would show as boxes) |
+| Distance | Short text (`"120 m"`, `"1,2 km"`), Montserrat 28 | changes every few seconds, so it must stay small; digits and units are ASCII in English and Turkish |
+| BLE | One new GATT service with one write-without-response characteristic, next to NUS on the same link; the board stays peripheral with 1 connection | Android shares one link between apps, so a serial logger app can stay connected at the same time |
+| Messages | Protocol v1 below: distance text, image chunks, end | an image is shown only once every byte of one id has arrived; a lost chunk keeps the old image; sizes over the slot are rejected |
+| Radio when not logging | **Deferred:** keep the 15–30 ms interval. A 100–200 ms interval while the raw stream isn't subscribed would save well under 1 mA (estimate) against an always-on backlight, and slow image transfers | revisit if the backlight becomes switchable |
+| Board threading | Each slot has its own staging buffer, filled in the Bluetooth RX thread under a mutex (`src/nav.c`, `src/nav_proto.c`); the main loop's UI update copies finished images in | LVGL is touched only from main; the IMU and processing threads never wait. Per-slot staging because the text image follows the arrow within milliseconds, before the 5 Hz display loop could empty a shared buffer; a mutex because both sides are threads and a 6.4 KB copy shouldn't hold interrupts off |
+| Screen | The nav view (arrow, distance, text) replaces the heading arrow and degrees while messages arrive; heading view again after `0x03` or 15 s without a message | the road monitor stays visible during navigation |
+| App | Kotlin, the platform BLE API (no libraries), foreground service of type `connectedDevice`, sideloaded APK | fewest moving parts; Play Store rules on notification access don't apply to a personal app |
+
+RAM: (arrow 6.4 KB + text 4.6 KB) × 2 (staging and display) = 22 KB; the build went from
+118 to 140 KB of 256 KB.
+
+### Protocol v1 (app → board)
+
+Service `96380001-d9a3-4efa-ab9b-09316d025c94`, one characteristic
+`96380002-d9a3-4efa-ab9b-09316d025c94` (write, write without response). One write is one
+message of at most ATT MTU − 3 bytes (244 at MTU 247). Numbers are little-endian.
+
+| Type | Bytes | Meaning |
+|---|---|---|
+| `0x01` distance | `01`, then 1–16 B of ASCII | distance to the next turn, shown as sent (`"120 m"`); the app replaces non-ASCII characters with `?` |
+| `0x02` image chunk | `02`, slot, id, w, h, offset (u16), then pixels | slot 0 = arrow (w, h ≤ 80), slot 1 = instruction text (w ≤ 144, h ≤ 32); pixels are 8-bit alpha (0 = background, 255 = full colour), row by row, w·h bytes per image |
+| `0x03` end | `03` | navigation ended: back to the heading view |
+
+- Offset 0 starts an image. Each later chunk must have the same slot, id, w and h, and
+  start exactly where the previous chunk ended; otherwise the board drops that image and
+  waits for the next offset 0. The image appears once all w·h bytes are in.
+- The app gives each new picture in a slot the next id (mod 256). A complete image whose
+  id is already shown is ignored, so re-sending costs no redraw.
+- While navigating, the app sends `0x01` on every Maps update and at least every 5 s, and
+  re-sends both images every 30 s (this covers a board reset). The board returns to the
+  heading view after 15 s without a message.
+
+### Steps
+
+| # | Work | Verified by | Flashes |
+|---|---|---|---|
+| 6a | **Capture app:** notification listener only, no BLE. Saves every Maps notification (all extras, icons as PNG) to a file and shows the parsed fields and both rendered images | one real cycling navigation on your phone with left, right and roundabout turns: each field identified; arrow and text images readable at board size; Live Updates checked on and off | 0 |
+| 6b | Board: nav service, message assembler, nav view. **Built and flashed 2026-12-26** with stage 5 | host C test of the assembler (`tests/nav_test.c`: in order, out of order, missing, repeated, oversize, resends, end, timeout; **passes**, and fails on 3 deliberately broken variants); the app's "Send test pattern" (replaces the planned `tools/nav_send.py`): status line `images 2, bad 0`, arrow and text on the display; no new IMU sequence gaps while images arrive | 1 (done) |
+| 6c | App: BLE link, forwarding, reconnect, background survival | real Maps navigation with the phone screen off for 10 min: board matches the phone within 1 s; link recovers after a board reset | 0 |
+
+Later, not in stage 6: the app saves the IMU stream per ride (replacing the serial terminal
+app) and adds phone GPS fixes to it. That gives a pothole map, and an absolute heading
+(GPS course over ground anchors the MEKF's relative heading while moving).
+
+### Risks
+
+- Maps changes its notification. The 6a capture screen stays in the app for re-checking
+  after Maps updates.
+- Android 16 Live Updates (Pixels first) changes the layout. Until the parser handles it,
+  turn it off in Settings → Apps → Maps → Notifications.
+- Samsung's battery saver (your S24) stops background apps: set the app's battery use to
+  Unrestricted (Settings → Apps → Road Nav → Battery).
+- Captures (and later GPS logs) contain street names near home: keep them out of git.
+- The app is built in Android Studio with Gemini from
+  [ANDROID_APP_PROMPT.md](ANDROID_APP_PROMPT.md), in `road_monitor/android/`. Gemini's
+  code gets the same checks as ours: the protocol tests in the prompt, then the 6a capture.
 
 ## Review log
 

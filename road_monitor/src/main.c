@@ -12,6 +12,8 @@
  *     "class smooth|rough|gravel|stopped", "heading reset".
  *   ble_stream's tx_thread.
  *   main(): RGB LED, display (5 Hz), USB status line once a second.
+ * Directions from the phone app arrive in the Bluetooth RX thread (src/nav.c,
+ * spec section 10) and replace the heading on the display while they last.
  *
  * Button A, short press: cycle the label off -> smooth -> rough -> gravel ->
  *   off and send "# label <name>". Held 1.5 s: heading reset to 0 (cyan flash).
@@ -22,6 +24,7 @@
  *   USB console repeats the reason).
  */
 #include <math.h>
+#include <string.h>
 #include <zephyr/kernel.h>
 #include <zephyr/device.h>
 #include <zephyr/drivers/gpio.h>
@@ -33,6 +36,7 @@
 
 #include "ble_stream.h"
 #include "monitor.h"
+#include "nav.h"
 #include "ui.h"
 
 #define REG_DRDY_PULSE_CFG_G 0x0B
@@ -307,7 +311,9 @@ int main(void)
 {
 	struct ble_stream_stats st;
 	struct nav_status ns;
-	uint32_t odr = 0, n0;
+	struct nav_status_view nv;
+	k_thread_runtime_stats_t rt, rt0 = {0};
+	uint32_t odr = 0, n0, cpu = 0;
 	int64_t t0;
 	int err;
 
@@ -331,6 +337,7 @@ int main(void)
 		atomic_val_t l = atomic_get(&label);
 
 		ble_stream_get_stats(&st);
+		nav_get(&nv);
 		k_spinlock_key_t key = k_spin_lock(&status_lock);
 
 		ns = status;
@@ -357,8 +364,10 @@ int main(void)
 				.ble = st.subscribed ? "live" : st.connected ? "conn" : "adv",
 				.label = label_name[l],
 				.potholes = ns.potholes,
+				.nav = nv.on,
 			};
 
+			memcpy(u.nav_dist, nv.dist, sizeof(u.nav_dist));
 			ui_update(&u);
 		}
 
@@ -376,16 +385,27 @@ int main(void)
 			t0 = now;
 			n0 = n;
 		}
+		/* CPU load over the last second, in 0.1 %: busy thread time / all time.
+		 * Interrupts count towards the thread they interrupted (often idle).
+		 */
+		if (k_thread_runtime_stats_all_get(&rt) == 0 &&
+		    rt.execution_cycles > rt0.execution_cycles) {
+			cpu = (uint32_t)((rt.total_cycles - rt0.total_cycles) * 1000U /
+					 (rt.execution_cycles - rt0.execution_cycles));
+			rt0 = rt;
+		}
 		printk("# imu %u samples, %u.%02u Hz, fetch errors %u | %s, markers %u | ble %s, "
 		       "payload %u B, interval %u us, phy %u, ll %u B | packets %u, "
 		       "send errors %u, queue drops %u | nav %s, heading %d deg, %s, "
-		       "potholes %u, turns %u, proc drops %u\n",
+		       "potholes %u, turns %u, proc drops %u | cpu %u.%u%% | "
+		       "directions %s '%s', images %u, msgs %u, bad %u\n",
 		       n_samples, odr / 100, odr % 100, fetch_errors, label_mark[l],
 		       (unsigned int)atomic_get(&markers),
 		       st.subscribed ? "streaming" : st.connected ? "connected" : "advertising",
 		       st.payload_max, st.interval_us, st.tx_phy, st.tx_len, st.packets,
 		       st.send_errors, st.queue_drops, ns.locked ? "locked" : "hold still",
 		       (int)heading_deg(ns.psi), ns.stopped ? "stopped" : features_class_name(ns.shown),
-		       ns.potholes, ns.turns, proc_drops);
+		       ns.potholes, ns.turns, proc_drops, cpu / 10, cpu % 10, nv.on ? "on" : "off",
+		       nv.dist, nv.images, nv.msgs, nv.bad);
 	}
 }

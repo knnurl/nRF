@@ -25,6 +25,20 @@
 	/delete-property/ regulator-always-on;
 };
 
+/*
+ * Battery on the BAT pads (spec section 3): hold VBAT_ENABLE (P0.14) low. Seeed's wiki:
+ * with it high, the divider puts more than its 3.6 V limit on P0.31 (the ADC input) while
+ * a cell is connected. Low costs ~3 uA and puts battery/3 on P0.31, for a level reading
+ * later. Charge current stays at the default 50 mA (P0.13 untouched).
+ */
+&gpio0 {
+	vbat_enable {
+		gpio-hog;
+		gpios = <14 GPIO_ACTIVE_HIGH>;
+		output-low;
+	};
+};
+
 /* Buttons to GND (spec section 4). D7 is uart0's RX pin; the console is USB. */
 &uart0 {
 	status = "disabled";

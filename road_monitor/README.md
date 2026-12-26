@@ -3,11 +3,13 @@
 Bike road monitor on the XIAO nRF52840 Sense. The design and stage plan are in
 [SPEC.md](SPEC.md).
 
-**Status (2026-12-26):** the stage 5 firmware is built but not yet run on the board. It
+**Status (2026-12-26):** the full firmware is on the board and its first run is clean
+(208.5 Hz, no drops); the display, phone streaming and directions are not yet checked. It
 is the stage 3 logger (the IMU at ~208 Hz streamed over BLE, the Nordic UART Service,
 with field labels and pothole markers from two buttons) plus processing on the board:
 MEKF heading and turn events, road features, stopped and pothole detectors, the road
-classifier (a placeholder until real rides are trained) and the round display. The
+classifier (a placeholder until real rides are trained), the round display, and Google
+Maps directions from the phone app in [android/](android/) (spec section 10). The
 lightweight logger alone is the git tag **`stage3-logger`**. Both build on the clean SDK:
 the 3 local edits to the SDK's board file are reverted (kept in
 [sdk-local-edits.patch](sdk-local-edits.patch); the overlay sets the power rails).
@@ -19,6 +21,7 @@ the 3 local edits to the SDK's board file are reverted (kept in
 | Button A (label, heading reset) | D7 | to GND; internal pull-up |
 | Button B (pothole) | D0 | to GND; internal pull-up (moved from D8, the display clock) |
 | Display GC9A01 | D1 CS, D2 RST, D3 DC, D8 SCK, D10 MOSI, 3V3, GND | checked alone with `display_test` |
+| Battery, 1S LiPo (e.g. 802030) | BAT+ / BAT− pads underneath | with a protection board; a switch in BAT+; charges over USB at 50 mA (spec section 3) |
 
 ## Build and flash
 
@@ -28,7 +31,7 @@ copy `build/road_monitor/zephyr/zephyr.uf2` onto the `XIAO-SENSE` drive.
 
 | Image | Size | Use |
 |---|---|---|
-| full firmware (this branch) | 465 KB flash, 118 KB RAM | dashboard, live detection, and the same raw stream |
+| full firmware (this branch) | 467 KB flash, 140 KB RAM | dashboard, live detection, directions, and the same raw stream |
 | logger (tag `stage3-logger`) | 179 KB flash, 70 KB RAM | rides for training, no display needed |
 
 To build the logger again: `git worktree add ../logger stage3-logger` (its source, next to
@@ -56,20 +59,26 @@ detected pothole. The centre shows "hold still" until the gyro bias locks (the b
 must be still for ~1.3 s), then an arrow and the heading in degrees, clockwise from
 the direction at the lock or the last reset. Top: the class name (`NO MODEL` until
 `src/model.h` is trained). Bottom: BLE (`adv`, `conn`, `live`), the label, and the
-number of detected potholes.
+number of detected potholes. While the phone app sends directions, the centre shows
+Maps' turn arrow, the distance and the instruction instead of the heading; the heading
+comes back when navigation ends or after 15 s without a message.
 
 The USB console prints a status line every second, for example:
 
 ```
 # imu 20800 samples, 208.45 Hz, fetch errors 0 | label smooth, markers 3 | ble streaming,
   payload 244 B, interval 30000 us, phy 1, ll 251 B | packets 2900, send errors 0, queue drops 0
-  | nav locked, heading 87 deg, no model, potholes 1, turns 2, proc drops 0
+  | nav locked, heading 87 deg, no model, potholes 1, turns 2, proc drops 0 | cpu 10.1%
+  | directions on '120 m', images 2, msgs 41, bad 0
 ```
 
 `payload` is bytes per notification (ATT MTU − 3), `phy 2` is the 2 Mbit/s radio mode,
 `ll` the link-layer packet size. `queue drops` counts samples lost because the link fell
 behind by more than ~2.5 s; `proc drops` samples the processing fell behind on (should
-stay 0).
+stay 0). `cpu` is the share of the last second the threads were busy (interrupt time that
+lands while the CPU idles counts as idle, so it reads a little low). `directions`: on
+while the app sends them, the distance as sent, images completed, messages received, and
+`bad` ones (malformed or out of order; should stay 0).
 
 ## Stream format
 
@@ -124,6 +133,19 @@ flash, the heading reads 0°, `markers 6`).
    `# detected pothole`, the ring flashes red, `potholes 1`.
 5. `proc drops 0` and `queue drops 0` throughout; the stream still checks clean with
    `stream_check.py`.
+6. Note `cpu` while streaming and while the arrow turns: it's the real compute load (at
+   rest, without a phone, the first run read ~10%). If you have a USB power meter, note
+   the current with the display on, and with the display unplugged: the backlight is
+   expected to dominate.
+
+**Directions (stage 6):**
+1. On the PC, the receiver's test (host clang):
+   `clang -std=c11 -Wall -Wextra -Werror -Isrc tests/nav_test.c src/nav_proto.c -o nav_test.exe`,
+   then `nav_test.exe`: "all checks passed".
+2. Road Nav app → Start forwarding → it finds `road_monitor` → Send test pattern. Status
+   line: `directions on`, `images 2`, `bad 0`; the display shows a left arrow and the test
+   text. 15 s later the heading view comes back.
+3. A real Maps route: the board follows the phone's notification within ~1 s.
 
 ## PC side (`ml/`)
 

@@ -8,6 +8,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "nav.h"
+
 struct ui_state {
 	bool locked;         /* false: "hold still" (no bias lock yet) */
 	float heading_deg;   /* clockwise from the start / last reset, 0..360 */
@@ -18,6 +20,8 @@ struct ui_state {
 	const char *ble;     /* "live", "conn", "adv" */
 	const char *label;   /* recording label: off, smooth, rough, gravel */
 	uint32_t potholes;   /* detected */
+	bool nav;            /* directions from the phone: nav view instead of the heading */
+	char nav_dist[NAV_DIST_MAX + 1];
 };
 
 int ui_init(void);       /* 0, or <0 if there is no display */
