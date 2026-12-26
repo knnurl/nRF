@@ -81,6 +81,26 @@ sizes, lost samples, the measured rate and whether accel and gyro look sane.
 blue) and B once (white flash). `stream_check.py` lists each marker with its time in the
 stream; the USB status line counts `markers 5`.
 
+## PC side (`ml/`)
+
+Python 3.10 with numpy ≥ 2 and scipy. Everything numeric is float32, in the same order as
+the C, so the firmware can be checked against it.
+
+| File | What |
+|---|---|
+| `features.py` | road features per 1.23 s window, stopped and pothole detectors |
+| `mekf.py` | MEKF (attitude + gyro bias), stillness lock, gated accel updates, ZARU, heading, turn events |
+| `monitor.py` | the firmware's per-sample step in Python (twin of `src/monitor.c`) |
+| `sim.py` | synthetic bike IMU data with known truth |
+| `test_mekf.py` | stage 1 check: `python ml/test_mekf.py` |
+
+`test_mekf.py` runs the spec's scenarios (still, 90° turns, 0.5 g braking, a 20° banked
+turn, gravel, stops with ZARU, power-on while riding, a slow U-turn, heading reset) with
+the accel gate on and off, then replays the desk recordings in `imu_ml/ml/data`.
+
+Turn event: heading change ≥ 45° within 4 s, then 5 s refractory (`TURN_*` in `mekf.py`
+and `src/mekf.h`). Heading reset: hold button A ≥ 1.5 s.
+
 ## Exercises
 
 1. **Flush a partly filled packet.** `tx_thread` sends a packet only when the next line
@@ -90,3 +110,13 @@ stream; the USB status line counts `markers 5`.
    `stream_check.py` that no sample is lost or duplicated.
 2. **Binary payload** (spec section 5 fallback): int16 raw counts, 12 B per sample after
    a 4 B index. Compare kB/s with the text stream in `stream_check.py`'s report.
+3. **The accel gating rule** (spec 1.2, reserved for you; implemented as `accel_gate()`
+   in `ml/mekf.py`). The gate decides when a block's mean accel is gravity. The current
+   rule: `| |mean a| − g_ref | < 0.04 g` **and** `|yaw rate over the block| < 2 °/s`.
+   The spec's first version used `|mean gyro − bias|`; the simulator showed pedalling
+   rocking (a roll rate of ~0.3 rad/s) defeats it on 64% of gravel blocks, while the
+   accel is fine then. Try other rules and compare `test_mekf.py`'s scenarios 3, 4 and 5
+   with the gate on and off: `|a|` only; rate only; a chi-square test on the innovation
+   `y = a/|a| − up`; a soft weight (scale `ACC_SIGMA` with `|a| − g_ref`) instead of a
+   hard gate. Also try a gentle 0.1 g acceleration for 20 s (scenario 7 shows ~2°):
+   which rule could see it at all?
