@@ -7,8 +7,18 @@ Bicycle road monitor on the XIAO nRF52840 Sense, IMU only (no GNSS):
 - **Display:** GC9A01 1.28" round 240×240 TFT shows heading, road class and recording status.
 - **Data capture:** raw IMU streamed over BLE (Nordic UART Service) to a phone app.
 
-`imu_ml` stays untouched as the gesture example. Status: **draft, nothing built yet**
-except `display_test` (stage 2, built, not yet run on hardware).
+`imu_ml` stays untouched as the gesture example.
+
+**Status (2026-12-26):**
+- Stage 1: done in Python, passes every synthetic scenario and the desk replay.
+- Stage 2: `display_test` runs on the board with correct serial output; not yet looked
+  at on a display.
+- Stage 3: the logger runs on the board (208.44 Hz on the clean SDK); tag
+  `stage3-logger`.
+- Stage 4: the pipeline is built and passes end to end on synthetic rides; no real
+  rides yet.
+- Stage 5: the firmware is built (465 KB flash, 118 KB RAM) and its C matches the Python
+  sample by sample on the PC; not yet run on the board, and no trained model yet.
 
 ## 1. Bike-specific facts the design depends on
 
@@ -33,8 +43,12 @@ except `display_test` (stage 2, built, not yet run on hardware).
      feed the filter ~100 near-identical measurements per time constant: it treats them as
      independent and becomes overconfident. And a gate on instantaneous `‖ω‖` would reopen
      while the low-pass still held the turn.)
-   - Gate on **`‖mean ω‖`** (bias-corrected), not mean `‖ω‖`: pedalling rocks the bike
-     back and forth and averages out, while a turn's yaw rate persists.
+   - Gate on the block's **yaw rate** (heading change over the block, bias-corrected,
+     about the true vertical), not `‖mean ω‖`. Pedalling rocks the bike about a
+     horizontal axis at ~0.3 rad/s; a 0.31 s block doesn't average that out, so the
+     `‖mean ω‖` gate rejected 64% of gravel blocks in the simulator and did worse than
+     no gate. A turn's yaw rate is what fools the accel, and it persists.
+     (2026-12-26, `ml/test_mekf.py`; README exercise 3.)
    - In a steady turn the accel's apparent lean is ≈ v·ω/g, so a tolerated error ε at top
      speed v_max gives ω_thr ≈ ε·g/v_max (2° at 10 m/s ≈ 2 °/s). The raw gyro bias alone
      is ~4.5 °/s, so the gate must use bias-corrected ω.
@@ -286,6 +300,8 @@ the local SDK edit does (see section 9).
 - **Button A** cycles the label: off → smooth → rough → gravel → off. The display shows it
   large (in the stage 3 logger, before the display is integrated, the onboard RGB LED
   shows it). Each change sends a marker `# label gravel` in the stream.
+  **Held ≥ 1.5 s** it resets the heading to 0° instead (stage 5; the label then changes
+  on release of a short press).
 - **Button B** sends `# pothole`. It's a **look-back** marker: you press it 0.5–1.5 s
   *after* the impact, once it's safe to take a hand off. `ml/split.py` places the event at
   the largest `r` peak within **[−2.5 s, +0.5 s]** of the press.
@@ -311,7 +327,7 @@ the local SDK edit does (see section 9).
 | Decision | Choice | Why |
 |---|---|---|
 | MEKF state | attitude error (3) + gyro bias (3) | standard; 6×6, about 20–50 µs per step on the M4F with `CONFIG_FPU=y` (off by default here) |
-| Measurement updates | block-mean accel, one update per block (2–4 Hz), gated on `‖ā‖` vs g and bias-corrected `‖mean ω‖` of the same block; ZARU when stopped | braking and banked turns both fool the accel; one update per block keeps measurements near-independent and the gate aligned with them; ZARU anchors the vertical bias |
+| Measurement updates | block-mean accel, one update per 64-sample block (3.3 Hz), gated on `‖ā‖` vs g and the bias-corrected yaw rate of the same block; ZARU when stopped | braking and banked turns both fool the accel; one update per block keeps measurements near-independent and the gate aligned with them; ZARU anchors the vertical bias |
 | Filter rate | 208 Hz nominal; measured rate used as the time step | fast bike turns; integration accuracy; the IMU clock isn't the nRF crystal |
 | Sampling | data-ready IRQ in the driver's own thread, pulsed DRDY, INT1 = gyro-ready only, sample counter | avoids the driver's edge-IRQ stall; one pulse per sample; drops are counted; no second fetch path |
 | Road signal | `r = ‖a‖ − g` (default) or the 3-axis band-energy sum, chosen in Python on the first rides | orientation-free; bands ≥ 5 Hz already remove braking/cornering; keeps the MEKF off the classifier's path |
@@ -345,10 +361,20 @@ braking and banked-turn scenarios. Starting point: section 1, fact 2.
 - BLE throughput depends on the phone (sequence numbers will show it; fallback: binary or QSPI).
 - Without speed, rough-fast vs gravel-slow may stay confused (fallback: wheel speed sensor on D4/D5).
 - Pedalling at 2× cadence is expected from biomechanics, not yet measured on your bike.
-- RAM/flash for BLE + LVGL + app is estimated to fit (256 KB RAM, 788 KB flash): measured at stage 5.
-- l2_e2's button1 must be rewired from P1.13 (D8) to P0.02 (D0).
-- Not decided yet: how a turn event is defined (heading change over what angle and time),
-  and how the heading is reset to 0° (no button is mapped for it).
+- RAM/flash for BLE + LVGL + app: measured at stage 5, 465 KB of 788 KB flash (57.6%)
+  and 118 KB of 256 KB RAM (44.9%); a trained model adds ~0.2 KB.
+- l2_e2's button1 is on P0.02 (D0) in its overlay now; the wire must move there too.
+- **Decided 2026-12-26:** a turn event is a heading change ≥ 45° within 4 s, then 5 s
+  refractory after which the window restarts, so one corner gives one event
+  (`TURN_*` in `ml/mekf.py` and `src/mekf.h`; a 180° U-turn over 10 s gives one event).
+  Heading reset to 0°: hold button A ≥ 1.5 s (Zephyr `input-longpress`; a short press
+  still cycles the label, now on release).
+- The stopped detector's thresholds are calibrated per training set: rms in the density
+  valley above the stillness cluster, gyro std at 2× the 95th percentile of the quiet
+  windows (Otsu split smooth from rough instead: stops are only ~10% of windows).
+- Gentle acceleration (0.05–0.1 g for 10+ s) still tilts the estimate by ~2–3°: no gate
+  can see it (spec 1.2). It doesn't touch the road features; heading error stays < 1°
+  per 360° of turns in the simulator.
 
 ## 9. Repo hygiene found during review
 
@@ -357,10 +383,12 @@ braking and banked-turn scenarios. Starting point: section 1, fact 2.
   folder isn't in git, so a fresh checkout would build differently. Upstream keeps the IMU
   regulator on via `regulator-boot-on`. Plan: revert the file
   (`git -C 3.4.3/zephyr checkout -- boards/seeed/xiao_ble/xiao_ble_nrf52840_sense.dts`)
-  and put anything still needed in app overlays. Verified at stage 3's flash.
+  and put anything still needed in app overlays. **Done** (2026-12-26): reverted; the
+  patch is kept in `road_monitor/sdk-local-edits.patch`; the IMU still powers up
+  (208.44 Hz on the stage 3 logger).
 - **Broken UF2 runner snippet** in Blinky, l2_e2, lsm6dsl, imu_test, imu_ml, tflm_hello:
   their `runners.yaml` says `nrfutil`, so `west flash` would fail. Manual UF2 copying is
-  unaffected. Fix: the one-line unconditional form above (verified in `display_test`).
+  unaffected. **Fixed** (2026-12-26) with the one-line unconditional form above.
 
 ## Review log
 
@@ -392,3 +420,15 @@ braking and banked-turn scenarios. Starting point: section 1, fact 2.
   Polling below the IMU's ODR (imu_ml: 50 Hz from 104 Hz) folds 25–52 Hz content down.
 - Gyro bias in the car matched the desk value to within 0.004 rad/s (supports small Q_b).
 - **Added:** accel Z offset ~+0.33 m/s² → compare `‖a‖` with g measured at power-on.
+
+2026-12-26: stages 1, 4 and 5 built without the board (synthetic rides with known truth,
+the desk recordings, and a host build of the C).
+- **Changed:** the accel gate uses the block's yaw rate (section 1.2). Bias random walk
+  5e-5 rad/s/√s, matched to a plausible temperature drift.
+- **Found:** the 0.034 g accel offset alone tilts the estimate by ~1.8° on an arbitrary
+  mount; only the 6-position calibration removes it. A pothole's largest peak may be the
+  rear wheel's (0.1–0.25 s after the front): the look-back alignment accepts either.
+- **Measured:** desk heading drift 0.35°/min on real data (bias residual ~0.006 °/s).
+  C vs Python on the same streams: heading within 1.4e-4°, features within 6e-6, every
+  discrete decision identical. Full firmware: 465 KB flash, 118 KB RAM; the processing
+  thread's worst call chain needs ~1.1 KB of its 3 KB stack.
