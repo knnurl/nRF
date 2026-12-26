@@ -7,8 +7,9 @@
 			gpios = <&gpio1 12 (GPIO_PULL_UP | GPIO_ACTIVE_LOW)>;
 			label = "Button 0";
 		};
+		/* D0 (P0.02): moved from D8 (P1.13), which is now the display's SPI clock */
 		button1: button_1 {
-			gpios = <&gpio1 13 (GPIO_PULL_UP | GPIO_ACTIVE_LOW)>;
+			gpios = <&gpio0 2 (GPIO_PULL_UP | GPIO_ACTIVE_LOW)>;
 			label = "Button 1";
 		};
 	};
