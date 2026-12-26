@@ -51,7 +51,7 @@ ZARU_GATE = F(0.02)      # rad/s: a bigger innovation is slow motion (a lean), n
 TURN_ANGLE_DEG = 45.0
 TURN_WINDOW_S = 4.0
 TURN_REFRACTORY_S = 5.0
-TURN_ANGLE = F(np.radians(TURN_ANGLE_DEG))
+TURN_ANGLE = F(TURN_ANGLE_DEG) * F(np.pi / 180)              # same float32 product as mekf.h
 TURN_WINDOW = int(TURN_WINDOW_S * FS / BLOCK + 0.5)          # 13 blocks
 TURN_REFRACTORY = int(TURN_REFRACTORY_S * FS / BLOCK + 0.5)  # 16 blocks
 
