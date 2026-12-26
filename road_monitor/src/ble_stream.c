@@ -6,8 +6,9 @@
  * starts with "#s<index>\n", the index of its first sample. The index counts
  * every sample the IMU delivered, so the gap between one packet's last sample
  * and the next packet's index is exactly the number of samples lost. Every
- * 10 s a "# odr <Hz>" line gives the measured sample rate. Lines starting
- * with '#' are never data.
+ * 10 s a "# odr <Hz>" line gives the measured sample rate. Markers such as
+ * "# label gravel" or "# pothole" sit between the samples they were made
+ * between. Lines starting with '#' are never data.
  *
  * The IMU thread only queues samples; tx_thread builds and sends packets.
  * bt_nus_send() blocks while the link's TX buffers are full, which slows only
@@ -26,9 +27,16 @@
 #define QUEUE_LEN 512   /* ~2.5 s at 208 Hz */
 #define MIN_PAYLOAD 100 /* header + rate line + longest sample line fit in 75 B */
 
-K_MSGQ_DEFINE(queue, sizeof(struct sample), QUEUE_LEN, 4);
+/* A queue entry is a sample, or a marker line when mark is set. */
+struct entry {
+	struct sample s;
+	const char *mark;
+};
+
+K_MSGQ_DEFINE(queue, sizeof(struct entry), QUEUE_LEN, 4);
 
 static struct ble_stream_stats stats;
+static volatile uint32_t next_index; /* index of the sample after the last one put */
 static atomic_t odr_pending; /* centi-Hz, 0 = none */
 static struct k_work adv_work;
 
@@ -135,14 +143,15 @@ static void tx_thread(void *p1, void *p2, void *p3)
 {
 	static char pkt[CONFIG_BT_L2CAP_TX_MTU - 3];
 	size_t len = 0;
-	struct sample s;
+	struct entry e;
+	const struct sample *s = &e.s;
 
 	ARG_UNUSED(p1);
 	ARG_UNUSED(p2);
 	ARG_UNUSED(p3);
 
 	while (1) {
-		k_msgq_get(&queue, &s, K_FOREVER);
+		k_msgq_get(&queue, &e, K_FOREVER);
 
 		size_t max = MIN((size_t)stats.payload_max, sizeof(pkt));
 
@@ -152,8 +161,9 @@ static void tx_thread(void *p1, void *p2, void *p3)
 		}
 
 		char line[64];
-		int n = snprintk(line, sizeof(line), "%d,%d,%d,%d,%d,%d\n", s.v[0], s.v[1],
-				 s.v[2], s.v[3], s.v[4], s.v[5]);
+		int n = e.mark ? snprintk(line, sizeof(line), "# %s\n", e.mark)
+			       : snprintk(line, sizeof(line), "%d,%d,%d,%d,%d,%d\n", s->v[0],
+					  s->v[1], s->v[2], s->v[3], s->v[4], s->v[5]);
 
 		if (len > 0 && len + n > max) {
 			send(pkt, len);
@@ -162,7 +172,7 @@ static void tx_thread(void *p1, void *p2, void *p3)
 		if (len == 0) {
 			uint32_t odr = atomic_set(&odr_pending, 0);
 
-			len = snprintk(pkt, max, "#s%u\n", s.index);
+			len = snprintk(pkt, max, "#s%u\n", s->index);
 			if (odr) {
 				len += snprintk(pkt + len, max - len, "# odr %u.%02u\n", odr / 100,
 						odr % 100);
@@ -196,7 +206,24 @@ int ble_stream_init(void)
 
 void ble_stream_put(const struct sample *s)
 {
-	if (k_msgq_put(&queue, s, K_NO_WAIT) != 0) {
+	const struct entry e = {.s = *s};
+
+	next_index = s->index + 1;
+	if (k_msgq_put(&queue, &e, K_NO_WAIT) != 0) {
+		stats.queue_drops++;
+	}
+}
+
+/* Callers run in other threads, but the IMU thread is cooperative, so a
+ * marker can't land between a sample's index++ and its put: next_index is
+ * always the index of the next sample to arrive. A packet that starts with
+ * a marker therefore gets the right "#s" header.
+ */
+void ble_stream_mark(const char *text)
+{
+	const struct entry e = {.s = {.index = next_index}, .mark = text};
+
+	if (k_msgq_put(&queue, &e, K_NO_WAIT) != 0) {
 		stats.queue_drops++;
 	}
 }

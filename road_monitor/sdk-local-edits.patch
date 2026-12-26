@@ -1,0 +1,21 @@
+diff --git a/boards/seeed/xiao_ble/xiao_ble_nrf52840_sense.dts b/boards/seeed/xiao_ble/xiao_ble_nrf52840_sense.dts
+index b2f1769745f..5d0661ea30c 100644
+--- a/boards/seeed/xiao_ble/xiao_ble_nrf52840_sense.dts
++++ b/boards/seeed/xiao_ble/xiao_ble_nrf52840_sense.dts
+@@ -17,6 +17,7 @@
+ 		compatible = "regulator-fixed";
+ 		enable-gpios = <&gpio1 10 (NRF_GPIO_DRIVE_S0H1 | GPIO_ACTIVE_HIGH)>;
+ 		regulator-name = "MSM261D3526HICPM-C-EN";
++		regulator-always-on;
+ 	};
+ 
+ 	lsm6ds3tr-c-en {
+@@ -25,6 +26,8 @@
+ 		regulator-name = "LSM6DS3TR_C_EN";
+ 		regulator-boot-on;
+ 		startup-delay-us = <3000>;
++		status = "okay";
++		regulator-always-on;
+ 	};
+ };
+ 

@@ -30,6 +30,12 @@ int ble_stream_init(void);
  */
 void ble_stream_put(const struct sample *s);
 
+/* Queue the line "# <text>" right after the last sample put, so it keeps its
+ * place in time (e.g. "label gravel", "pothole"). text must be a static
+ * string: only the pointer is queued. Never blocks; counted when dropped.
+ */
+void ble_stream_mark(const char *text);
+
 /* Send "# odr <rate>" at the start of the next packet; rate in 0.01 Hz. */
 void ble_stream_set_odr(uint32_t centi_hz);
 

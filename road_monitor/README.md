@@ -1,8 +1,18 @@
 # road_monitor
 
 Bike road monitor on the XIAO nRF52840 Sense. The design and stage plan are in
-[SPEC.md](SPEC.md). **Built so far:** logger part 1, the IMU at ~208 Hz streamed over
-BLE (Nordic UART Service). Buttons and label markers come next (spec stage 3).
+[SPEC.md](SPEC.md). **Built so far:** the stage 3 logger, the IMU at ~208 Hz streamed
+over BLE (Nordic UART Service) with field labels and pothole markers from two buttons.
+It builds on the clean SDK: the 3 local edits to the SDK's board file are reverted
+(kept in [sdk-local-edits.patch](sdk-local-edits.patch); the overlay sets the power rails).
+
+## Wiring
+
+| Part | XIAO pin | Note |
+|---|---|---|
+| Button A (label) | D7 | to GND; internal pull-up |
+| Button B (pothole) | D0 | to GND; internal pull-up (moved from D8, the display clock) |
+| Display (stage 2) | D1 CS, D2 RST, D3 DC, D8 SCK, D10 MOSI | see `display_test` |
 
 ## Build and flash
 
@@ -12,18 +22,23 @@ copy `build/road_monitor/zephyr/zephyr.uf2` onto the `XIAO-SENSE` drive.
 
 ## What the board shows
 
+**Button A** cycles the label off → smooth → rough → gravel → off; each press sends
+`# label <name>`. **Button B** sends `# pothole`, a look-back marker: press it 0.5–1.5 s
+*after* the impact, once it's safe to take a hand off (spec section 5).
+
 | LED | Meaning |
 |---|---|
-| blue | advertising as `road_monitor` |
-| cyan | a phone is connected, notifications off |
-| green | streaming |
+| colour | the label: blue off, green smooth, yellow rough, magenta gravel |
+| steady | streaming to a phone |
+| blinking (1 Hz) | not streaming: no phone, or notifications off |
+| white flash | pothole marker sent |
 | blinking red | start-up failed; the USB console repeats the reason every second |
 
 The USB console prints a status line every second, for example:
 
 ```
-# imu 20800 samples, 207.63 Hz, fetch errors 0 | ble streaming, payload 244 B,
-  interval 30000 us, phy 2, ll 251 B | packets 2900, send errors 0, queue drops 0
+# imu 20800 samples, 208.45 Hz, fetch errors 0 | label smooth, markers 3 | ble streaming,
+  payload 244 B, interval 30000 us, phy 1, ll 251 B | packets 2900, send errors 0, queue drops 0
 ```
 
 `payload` is bytes per notification (ATT MTU − 3), `phy 2` is the 2 Mbit/s radio mode,
@@ -35,8 +50,10 @@ behind by more than ~2.5 s.
 Each notification starts with `#s<index>` (the index of its first sample), then whole
 lines `ax,ay,az,gx,gy,gz` in mg and mdps. The index counts every sample the IMU
 delivered, so a jump in it is exactly the number of samples lost. Every 10 s a
-`# odr <Hz>` line gives the measured sample rate (the IMU's clock isn't exactly 208 Hz).
-Lines starting with `#` are never data.
+`# odr <Hz>` line gives the measured sample rate (the IMU's clock isn't exactly 208 Hz),
+followed by the current `# label <name>`, so a log that starts late still knows the label.
+Button markers (`# label <name>`, `# pothole`) sit between the samples they were pressed
+between. Lines starting with `#` are never data.
 
 ## Testing
 
@@ -59,6 +76,10 @@ sizes, lost samples, the measured rate and whether accel and gyro look sane.
 
 **Pass:** no lost samples while the phone stays close, rate 205–211 Hz, accel
 |mean| ≈ 1.0–1.03 g with the board at rest (this board reads ~3% high on Z).
+
+**Buttons:** while streaming, press A four times (the LED goes green, yellow, magenta,
+blue) and B once (white flash). `stream_check.py` lists each marker with its time in the
+stream; the USB status line counts `markers 5`.
 
 ## Exercises
 

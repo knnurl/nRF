@@ -7,7 +7,9 @@ Usage:
 
 Stream format (src/ble_stream.c): each notification starts with "#s<index>" (index of
 its first sample), then whole lines "ax,ay,az,gx,gy,gz" in mg and mdps; every 10 s a
-"# odr <Hz>" line. Lines may carry a prefix such as a phone app's timestamp.
+"# odr <Hz>" line and the current "# label <name>"; button presses add "# label <name>"
+or "# pothole" between the samples they came between. Lines may carry a prefix such as
+a phone app's timestamp.
 """
 import asyncio
 import re
@@ -20,6 +22,7 @@ NUS_TX = "6e400003-b5a3-f393-e0a9-e50e24dcca9e"  # notifications, board -> phone
 HEADER = re.compile(r"#s(\d+)\s*$")
 ODR = re.compile(r"# odr (\d+\.\d+)")
 SAMPLE = re.compile(r"(-?\d+),(-?\d+),(-?\d+),(-?\d+),(-?\d+),(-?\d+)\s*$")
+MARKER = re.compile(r"# (label \w+|pothole)\s*$")
 
 
 async def record(seconds):
@@ -50,7 +53,7 @@ async def record(seconds):
 
 
 def check(path):
-    starts, counts, rows, odrs, junk = [], [], [], [], 0
+    starts, counts, rows, odrs, marks, junk = [], [], [], [], [], 0
     for line in open(path, encoding="utf-8", errors="replace"):
         line = line.rstrip("\r\n")
         if m := HEADER.search(line):
@@ -58,6 +61,9 @@ def check(path):
             counts.append(0)
         elif m := ODR.search(line):
             odrs.append(float(m.group(1)))
+        elif m := MARKER.search(line):
+            if starts:  # sample index the marker comes before
+                marks.append((starts[-1] + counts[-1], m.group(1)))
         elif m := SAMPLE.search(line):
             if counts:
                 counts[-1] += 1
@@ -80,6 +86,17 @@ def check(path):
               f"{len(odrs)} reports; stream length {span / np.mean(odrs):.1f} s")
     else:
         print("no '# odr' line yet (the first comes 10 s after power-on)")
+
+    # Label changes (not the 10 s repeats) and every pothole, in stream seconds
+    hz = np.mean(odrs) if odrs else 208.0
+    shown, last_label = [], None
+    for idx, text in marks:
+        if text.startswith("label"):
+            if text == last_label:
+                continue
+            last_label = text
+        shown.append(f"{text} at {(idx - starts[0]) / hz:.2f} s")
+    print(f"markers: {len(marks)} lines; " + ("; ".join(shown) if shown else "none"))
 
     x = np.array(rows, dtype=float)
     acc_g = np.linalg.norm(x[:, :3].mean(0)) / 1000

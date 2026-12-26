@@ -1,3 +1,6 @@
+#include <zephyr/dt-bindings/gpio/gpio.h>
+#include <zephyr/dt-bindings/input/input-event-codes.h>
+
 /*
  * Start the IMU driver from main() instead of at boot: the LSM6DS3TR-C's first
  * I2C transfer after boot hangs, and a failed init can't be retried
@@ -18,4 +21,27 @@
 
 &{/msm261d3526hicpm-c-en} {
 	/delete-property/ regulator-always-on;
+};
+
+/* Buttons to GND (spec section 4). D7 is uart0's RX pin; the console is USB. */
+&uart0 {
+	status = "disabled";
+};
+
+/ {
+	buttons {
+		compatible = "gpio-keys";
+
+		button_a: button_a {
+			gpios = <&xiao_d 7 (GPIO_PULL_UP | GPIO_ACTIVE_LOW)>;
+			label = "label";
+			zephyr,code = <INPUT_KEY_A>;
+		};
+
+		button_b: button_b {
+			gpios = <&xiao_d 0 (GPIO_PULL_UP | GPIO_ACTIVE_LOW)>;
+			label = "pothole marker";
+			zephyr,code = <INPUT_KEY_B>;
+		};
+	};
 };
