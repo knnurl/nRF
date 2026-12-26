@@ -59,6 +59,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.core.content.res.ResourcesCompat
 import androidx.core.content.FileProvider
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -308,7 +309,7 @@ private fun RoadNavScreen() {
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Text("Board preview (240×240, 2× nearest)", style = MaterialTheme.typography.titleMedium)
+                Text("Board preview: nav view (240×240, 2×)", style = MaterialTheme.typography.titleMedium)
                 BoardPreview(instruction = instruction)
             }
         }
@@ -365,8 +366,12 @@ private fun MonoLine(label: String, value: String?) {
 
 @Composable
 private fun BoardPreview(instruction: NavInstruction?) {
+    val context = LocalContext.current
+    val montserrat = remember {
+        ResourcesCompat.getFont(context, R.font.montserrat_medium) ?: Typeface.DEFAULT
+    }
     val previewBitmap = remember(instruction) {
-        renderBoardPreviewBitmap(instruction)
+        renderBoardPreviewBitmap(instruction, montserrat)
     }
     val imageBitmap = remember(previewBitmap) { previewBitmap.asImageBitmap() }
     val sizeDp = with(LocalDensity.current) { 480.toDp() }
@@ -381,50 +386,82 @@ private fun BoardPreview(instruction: NavInstruction?) {
     }
 }
 
-/**
- * Renders the exact 240x240 circular board preview using the exact AlphaImage bytes that
- * are sent over BLE (80x80 arrow mask + 144x32 text mask) and the distance string.
+/*
+ * The board's nav view (road_monitor/src/ui.c), for the 240x240 preview. Keep in step with
+ * ui.c: ring 8 px; arrow centred 50 px above the middle; distance row centred 12 px below
+ * it (number Montserrat 48, unit Montserrat 20, 6 px apart, on one baseline); text image
+ * centred 62 px below. The road-class ring colour comes from the board, so a neutral track
+ * is drawn here.
  */
-private fun renderBoardPreviewBitmap(instruction: NavInstruction?): Bitmap {
-    val w = 240
-    val h = 240
-    val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+private const val BOARD_TEXT = 0xFFF2F2F2.toInt()
+private const val BOARD_DIM = 0xFF9AA0A6.toInt()
+private const val BOARD_TRACK = 0xFF2A2D33.toInt()
+private const val BOARD_RING_W = 8f
+private const val NAV_ARROW_Y = -50
+private const val NAV_DIST_Y = 12
+private const val NAV_TEXT_Y = 62
+private const val NUM_SIZE = 48f   // Montserrat 48: line height 52, baseline 9 from the bottom
+private const val NUM_LINE_H = 52
+private const val NUM_BASE = 9
+private const val UNIT_SIZE = 20f
+private const val DIST_GAP = 6f
+
+/**
+ * Renders the board's 240x240 nav view from the exact bytes sent over BLE: the arrow and
+ * text masks and the distance after NavProtocol's ASCII cleaning, in the board's font.
+ */
+private fun renderBoardPreviewBitmap(instruction: NavInstruction?, font: Typeface): Bitmap {
+    val bmp = Bitmap.createBitmap(240, 240, Bitmap.Config.ARGB_8888)
     val canvas = Canvas(bmp)
     canvas.drawColor(Color.TRANSPARENT)
+    canvas.drawCircle(120f, 120f, 120f, Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.BLACK })
+    canvas.drawCircle(120f, 120f, 120f - BOARD_RING_W / 2, Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = BOARD_TRACK
+        style = Paint.Style.STROKE
+        strokeWidth = BOARD_RING_W
+    })
 
-    val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.BLACK
-        style = Paint.Style.FILL
-    }
-    canvas.drawCircle(120f, 120f, 120f, bgPaint)
-
-    if (instruction != null) {
-        val arrowMask = Images.toAlphaMask(instruction.arrow, NavProtocol.ARROW_W, NavProtocol.ARROW_H)
-        blitAlphaMask(bmp, arrowMask, dstX = 80, dstY = 24)
-
-        val distPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.WHITE
-            textSize = 32f
+    if (instruction == null) {
+        canvas.drawText("No active nav", 120f, 127f, Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = BOARD_DIM
+            textSize = UNIT_SIZE
             textAlign = Paint.Align.CENTER
-            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-        }
-        canvas.drawText(instruction.distance, 120f, 142f, distPaint)
-
-        val textMask = TextRender.renderText(instruction.instruction, NavProtocol.TEXT_W, NavProtocol.TEXT_H)
-        blitAlphaMask(bmp, textMask, dstX = 48, dstY = 160)
-    } else {
-        val idlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.DKGRAY
-            textSize = 18f
-            textAlign = Paint.Align.CENTER
-            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-        }
-        canvas.drawText("No active nav", 120f, 126f, idlePaint)
+            typeface = font
+        })
+        return bmp
     }
 
+    val arrowMask = Images.toAlphaMask(instruction.arrow, NavProtocol.ARROW_W, NavProtocol.ARROW_H)
+    blitAlphaMask(bmp, arrowMask, 120 - arrowMask.w / 2, 120 + NAV_ARROW_Y - arrowMask.h / 2)
+    val textMask = TextRender.renderText(instruction.instruction, NavProtocol.TEXT_W, NavProtocol.TEXT_H)
+    blitAlphaMask(bmp, textMask, 120 - textMask.w / 2, 120 + NAV_TEXT_Y - textMask.h / 2)
+
+    // The board splits the distance at its first space: "120 m" -> "120" large, "m" small.
+    val msg = NavProtocol.encodeDistance(instruction.distance)
+    val sent = String(msg, 1, msg.size - 1, Charsets.US_ASCII)
+    val space = sent.indexOf(' ')
+    val num = if (space >= 0) sent.substring(0, space) else sent
+    val unit = if (space >= 0) sent.substring(space + 1) else ""
+    val numPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = BOARD_TEXT
+        textSize = NUM_SIZE
+        typeface = font
+    }
+    val unitPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = BOARD_DIM
+        textSize = UNIT_SIZE
+        typeface = font
+    }
+    val numW = numPaint.measureText(num)
+    val unitW = unitPaint.measureText(unit)
+    val left = 120f - (numW + DIST_GAP + unitW) / 2
+    val baseline = (120 + NAV_DIST_Y + NUM_LINE_H / 2 - NUM_BASE).toFloat()
+    canvas.drawText(num, left, baseline, numPaint)
+    canvas.drawText(unit, left + numW + DIST_GAP, baseline, unitPaint)
     return bmp
 }
 
+/** Draws a mask as the board does: its alpha blended in the board's text colour on black. */
 private fun blitAlphaMask(target: Bitmap, mask: AlphaImage, dstX: Int, dstY: Int) {
     for (y in 0 until mask.h) {
         val ty = dstY + y
@@ -434,8 +471,8 @@ private fun blitAlphaMask(target: Bitmap, mask: AlphaImage, dstX: Int, dstY: Int
             if (tx !in 0 until target.width) continue
             val a = mask.getUnsigned(x, y)
             if (a > 0) {
-                val color = (0xFF shl 24) or (a shl 16) or (a shl 8) or a
-                target.setPixel(tx, ty, color)
+                val v = 0xF2 * a / 255
+                target.setPixel(tx, ty, (0xFF shl 24) or (v shl 16) or (v shl 8) or v)
             }
         }
     }
