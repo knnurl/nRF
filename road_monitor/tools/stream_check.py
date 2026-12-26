@@ -8,8 +8,9 @@ Usage:
 Stream format (src/ble_stream.c): each notification starts with "#s<index>" (index of
 its first sample), then whole lines "ax,ay,az,gx,gy,gz" in mg and mdps; every 10 s a
 "# odr <Hz>" line and the current "# label <name>"; button presses add "# label <name>"
-or "# pothole" between the samples they came between. Lines may carry a prefix such as
-a phone app's timestamp.
+or "# pothole" between the samples they came between. The full firmware also sends its
+detections ("# turn left", "# class rough", "# detected pothole", ...). Lines may carry
+a prefix such as a phone app's timestamp.
 """
 import asyncio
 import re
@@ -22,7 +23,7 @@ NUS_TX = "6e400003-b5a3-f393-e0a9-e50e24dcca9e"  # notifications, board -> phone
 HEADER = re.compile(r"#s(\d+)\s*$")
 ODR = re.compile(r"# odr (\d+\.\d+)")
 SAMPLE = re.compile(r"(-?\d+),(-?\d+),(-?\d+),(-?\d+),(-?\d+),(-?\d+)\s*$")
-MARKER = re.compile(r"# (label \w+|pothole)\s*$")
+MARKER = re.compile(r"# (\S.*?)\s*$")  # buttons, and the full firmware's detections
 
 
 async def record(seconds):
@@ -87,16 +88,22 @@ def check(path):
     else:
         print("no '# odr' line yet (the first comes 10 s after power-on)")
 
-    # Label changes (not the 10 s repeats) and every pothole, in stream seconds
+    # Label changes (not the 10 s repeats) and pothole presses, in stream seconds;
+    # the full firmware's own markers (turns, classes, detections) just counted
     hz = np.mean(odrs) if odrs else 208.0
-    shown, last_label = [], None
+    shown, last_label, other = [], None, {}
     for idx, text in marks:
         if text.startswith("label"):
             if text == last_label:
                 continue
             last_label = text
+        elif text != "pothole":
+            other[text] = other.get(text, 0) + 1
+            continue
         shown.append(f"{text} at {(idx - starts[0]) / hz:.2f} s")
-    print(f"markers: {len(marks)} lines; " + ("; ".join(shown) if shown else "none"))
+    print(f"markers: {len(marks)} lines; " + ("; ".join(shown) if shown else "no button markers"))
+    if other:
+        print("board markers: " + ", ".join(f"{t} x{n}" for t, n in sorted(other.items())))
 
     x = np.array(rows, dtype=float)
     acc_g = np.linalg.norm(x[:, :3].mean(0)) / 1000

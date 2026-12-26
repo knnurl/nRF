@@ -10,6 +10,7 @@
 #include <stdint.h>
 
 #define MEKF_FS 208.0f /* nominal rate: blocks and turn windows are in samples */
+#define MEKF_FS_HZ 208 /* the same, for integer block counts */
 #define MEKF_BLOCK 64  /* samples per accel update: 0.31 s */
 
 /* Noise model */
@@ -29,15 +30,17 @@
 #define MEKF_ZARU_NEFF 16.0f     /* effective independent samples per window */
 #define MEKF_ZARU_GATE 0.02f     /* rad/s: bigger innovations are motion */
 
-/* Turn events: >= TURN_ANGLE_DEG within TURN_WINDOW_S, then TURN_REFRACTORY_S
+/* Turn events: >= TURN_ANGLE_DEG within TURN_WINDOW_MS, then TURN_REFRACTORY_MS
  * of silence, after which the window restarts (one corner = one event).
+ * Same values as TURN_*_S in ml/mekf.py.
  */
 #define TURN_ANGLE_DEG 45.0f
-#define TURN_WINDOW_S 4.0f
-#define TURN_REFRACTORY_S 5.0f
+#define TURN_WINDOW_MS 4000
+#define TURN_REFRACTORY_MS 5000
 #define TURN_ANGLE (TURN_ANGLE_DEG * (float)(3.14159265358979323846 / 180.0))
-#define TURN_WINDOW ((int)(TURN_WINDOW_S * MEKF_FS / MEKF_BLOCK + 0.5f))
-#define TURN_REFRACTORY ((int)(TURN_REFRACTORY_S * MEKF_FS / MEKF_BLOCK + 0.5f))
+/* in blocks, rounded: 13 and 16 */
+#define TURN_WINDOW ((TURN_WINDOW_MS * MEKF_FS_HZ / MEKF_BLOCK + 500) / 1000)
+#define TURN_REFRACTORY ((TURN_REFRACTORY_MS * MEKF_FS_HZ / MEKF_BLOCK + 500) / 1000)
 
 struct mekf {
 	float q[4];    /* body -> world, w x y z; world z up */

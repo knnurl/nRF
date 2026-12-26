@@ -1,45 +1,68 @@
 /*
- * road_monitor logger (spec stage 3): the IMU at ~208 Hz streamed over BLE,
- * with field labels from two buttons (spec sections 2, 4 and 5).
+ * road_monitor (spec stage 5): the stage 3 logger plus on-board processing.
+ * The lightweight logger alone is tag stage3-logger.
  *
- * The IMU's data-ready pulse (P0.11) wakes the driver's own thread, which
- * fetches one sample in imu_ready() and queues it for ble_stream.
- * Button A (D7) cycles the label off -> smooth -> rough -> gravel -> off and
- * sends "# label <name>"; button B (D0) sends "# pothole" (a look-back marker:
- * pressed 0.5-1.5 s after the impact). main() measures the real sample rate,
- * prints a status line over USB once a second and drives the RGB LED:
- *   colour = label: blue off, green smooth, yellow rough, magenta gravel;
- *   steady = streaming to a phone, blinking = not streaming;
- *   white flash = pothole marker sent;
- *   blinking red = start-up failure (the USB console repeats the reason).
+ * Threads, highest priority first (spec section 2):
+ *   IMU driver thread (cooperative): imu_ready() fetches each sample on its
+ *     data-ready pulse and queues it twice: raw for BLE (unchanged from the
+ *     logger) and for processing.
+ *   proc_thread: monitor_step() per sample (src/monitor.c): features, MEKF,
+ *     heading, turn events, stopped, potholes, road class. Detections go into
+ *     the stream as markers: "locked", "turn left|right", "detected pothole",
+ *     "class smooth|rough|gravel|stopped", "heading reset".
+ *   ble_stream's tx_thread.
+ *   main(): RGB LED, display (5 Hz), USB status line once a second.
+ *
+ * Button A, short press: cycle the label off -> smooth -> rough -> gravel ->
+ *   off and send "# label <name>". Held 1.5 s: heading reset to 0 (cyan flash).
+ * Button B: "# pothole", a look-back marker (pressed 0.5-1.5 s after impact).
+ * LED: colour = label (blue off, green smooth, yellow rough, magenta gravel);
+ *   steady = streaming to a phone, blinking = not; white flash = pothole
+ *   marker; cyan flash = heading reset; blinking red = start-up failure (the
+ *   USB console repeats the reason).
  */
+#include <math.h>
 #include <zephyr/kernel.h>
 #include <zephyr/device.h>
 #include <zephyr/drivers/gpio.h>
 #include <zephyr/drivers/i2c.h>
 #include <zephyr/drivers/sensor.h>
 #include <zephyr/input/input.h>
+#include <zephyr/spinlock.h>
 #include <zephyr/sys/printk.h>
 
 #include "ble_stream.h"
+#include "monitor.h"
+#include "ui.h"
 
 #define REG_DRDY_PULSE_CFG_G 0x0B
 #define DRDY_PULSED BIT(7)
 #define REG_INT1_CTRL 0x0D
 #define INT1_DRDY_XL BIT(0)
 
-#define ODR_WINDOW_MS 10000 /* rate measured over 10 s, sent as "# odr" */
+#define ODR_WINDOW_MS 10000   /* rate measured over 10 s, sent as "# odr" */
+#define PROC_QUEUE_LEN 64     /* 0.3 s at 208 Hz */
+#define FLASH_MS 300          /* LED flash for a button action */
+#define POTHOLE_FLASH_MS 600  /* display ring red after a detected pothole */
 
-enum { RED = 1, GREEN = 2, BLUE = 4, YELLOW = RED | GREEN, MAGENTA = RED | BLUE, WHITE = 7 };
+enum { RED = 1, GREEN = 2, BLUE = 4, YELLOW = RED | GREEN, MAGENTA = RED | BLUE,
+       CYAN = GREEN | BLUE, WHITE = 7 };
 
 /* Field labels, cycled by button A. The marker text is sent as "# <text>". */
 static const char *const label_mark[] = {"label off", "label smooth", "label rough",
 					 "label gravel"};
+static const char *const label_name[] = {"off", "smooth", "rough", "gravel"};
 static const uint8_t label_colour[] = {BLUE, GREEN, YELLOW, MAGENTA};
+/* Display state markers: the 3 road classes (ml/split.py order), then stopped */
+static const char *const class_mark[] = {"class smooth", "class rough", "class gravel",
+					 "class stopped"};
 
 static atomic_t label;           /* index into label_mark */
 static atomic_t markers;         /* button presses sent as markers */
-static atomic_t flash_until;     /* k_uptime_get_32() until which the LED flashes white */
+static atomic_t flash_until;     /* k_uptime_get_32() until which the LED flashes */
+static atomic_t flash_colour;
+static atomic_t reset_request;   /* heading reset, done by proc_thread */
+static atomic_t odr_centi;       /* measured rate for the MEKF time step, 0 = not yet */
 
 static const struct device *const imu = DEVICE_DT_GET(DT_NODELABEL(lsm6ds3tr_c));
 static const struct i2c_dt_spec imu_i2c = I2C_DT_SPEC_GET(DT_NODELABEL(lsm6ds3tr_c));
@@ -52,12 +75,33 @@ static const struct gpio_dt_spec leds[] = {
 
 static volatile uint32_t n_samples;    /* samples fetched since start */
 static volatile uint32_t fetch_errors;
+static volatile uint32_t proc_drops;   /* samples the processing fell behind on */
+
+K_MSGQ_DEFINE(proc_q, sizeof(struct sample), PROC_QUEUE_LEN, 4);
+
+/* What proc_thread found, for the display and the status line */
+struct nav_status {
+	bool locked, stopped;
+	float psi;                 /* rad, counter-clockwise */
+	int shown;                 /* road class on the display, -1 none */
+	uint32_t potholes, turns;
+	uint32_t pothole_ms;       /* k_uptime_get_32() of the last detection */
+};
+static struct nav_status status = {.shown = -1};
+static struct k_spinlock status_lock;
+static struct monitor mon;
 
 static void show_colour(uint8_t c)
 {
 	for (int i = 0; i < ARRAY_SIZE(leds); i++) {
 		gpio_pin_set_dt(&leds[i], (c >> i) & 1);
 	}
+}
+
+static void flash(uint8_t colour)
+{
+	atomic_set(&flash_colour, colour);
+	atomic_set(&flash_until, (atomic_val_t)(k_uptime_get_32() + FLASH_MS));
 }
 
 /* Blink red forever, repeating the reason: a serial monitor opened after
@@ -110,23 +154,104 @@ static void imu_ready(const struct device *dev, const struct sensor_trigger *tri
 	}
 	s.index = n_samples++;
 	ble_stream_put(&s);
+	if (k_msgq_put(&proc_q, &s, K_NO_WAIT) != 0) {
+		proc_drops++;
+	}
 }
 
-/* Debounced key events from gpio-keys, in the input thread. Presses only. */
+/* Processes every sample on the stream's integers, as ml/monitor.py does on a log. */
+static void proc_thread(void *p1, void *p2, void *p3)
+{
+	struct sample s;
+	struct monitor_out out;
+	uint32_t centi = 0;
+	int ring = -1; /* last class marker sent: 0-2 class, 3 stopped */
+
+	ARG_UNUSED(p1);
+	ARG_UNUSED(p2);
+	ARG_UNUSED(p3);
+	if (monitor_init(&mon, 1.0f / MEKF_FS) != 0) {
+		printk("# ERROR: FFT init failed: no processing\n");
+		return;
+	}
+	while (1) {
+		float acc[3], gyr[3];
+
+		k_msgq_get(&proc_q, &s, K_FOREVER);
+		uint32_t c = atomic_get(&odr_centi);
+
+		if (c != centi) { /* measured every 10 s; nominal until then */
+			centi = c;
+			mon.nav.dt = 100.0f / (float)c;
+		}
+		if (atomic_cas(&reset_request, 1, 0)) {
+			nav_reset_heading(&mon.nav);
+			ble_stream_mark("heading reset");
+		}
+		bool was_locked = mon.nav.locked;
+
+		monitor_units(s.v, acc, gyr);
+		monitor_step(&mon, acc, gyr, &out);
+		if (!was_locked && mon.nav.locked) {
+			ble_stream_mark("locked");
+		}
+		if (out.turn) {
+			ble_stream_mark(out.turn > 0 ? "turn left" : "turn right");
+		}
+		if (out.flags & FEAT_POTHOLE) {
+			ble_stream_mark("detected pothole");
+		}
+		if (out.flags & FEAT_WINDOW) {
+			int now = out.w.stopped ? 3 : mon.shown;
+
+			if (now >= 0 && now != ring) {
+				ring = now;
+				ble_stream_mark(class_mark[now]);
+			}
+		}
+
+		k_spinlock_key_t key = k_spin_lock(&status_lock);
+
+		status.locked = mon.nav.locked;
+		status.psi = mon.nav.psi;
+		status.shown = mon.shown;
+		if (out.flags & FEAT_WINDOW) {
+			status.stopped = out.w.stopped;
+		}
+		if (out.turn) {
+			status.turns++;
+		}
+		if (out.flags & FEAT_POTHOLE) {
+			status.potholes++;
+			status.pothole_ms = k_uptime_get_32();
+		}
+		k_spin_unlock(&status_lock, key);
+	}
+}
+
+K_THREAD_DEFINE(proc_tid, 3072, proc_thread, NULL, NULL, NULL, 4, 0, 0);
+
+/* Debounced key events, in the input thread. Button A arrives through the
+ * longpress node (overlay) as INPUT_KEY_L (short) or INPUT_KEY_H (held 1.5 s);
+ * its raw INPUT_KEY_A is ignored. Presses only.
+ */
 static void on_key(struct input_event *evt, void *user_data)
 {
 	ARG_UNUSED(user_data);
 	if (evt->type != INPUT_EV_KEY || evt->value != 1) {
 		return;
 	}
-	if (evt->code == INPUT_KEY_A) {
+	if (evt->code == INPUT_KEY_L) {
 		atomic_val_t l = (atomic_get(&label) + 1) % ARRAY_SIZE(label_mark);
 
 		atomic_set(&label, l);
 		ble_stream_mark(label_mark[l]);
+	} else if (evt->code == INPUT_KEY_H) {
+		atomic_set(&reset_request, 1);
+		flash(CYAN);
 	} else if (evt->code == INPUT_KEY_B) {
 		ble_stream_mark("pothole");
-		atomic_set(&flash_until, (atomic_val_t)(k_uptime_get_32() + 300));
+		flash(WHITE);
 	} else {
 		return;
 	}
@@ -170,9 +295,18 @@ static void start_imu(void)
 	}
 }
 
+/* Heading for people: degrees clockwise from the start direction, 0..360 */
+static float heading_deg(float psi)
+{
+	float d = fmodf(-psi * 57.2957795f, 360.0f);
+
+	return d < 0.0f ? d + 360.0f : d;
+}
+
 int main(void)
 {
 	struct ble_stream_stats st;
+	struct nav_status ns;
 	uint32_t odr = 0, n0;
 	int64_t t0;
 	int err;
@@ -186,6 +320,7 @@ int main(void)
 	if (err) {
 		fail("Bluetooth start failed", err);
 	}
+	bool display = ui_init() == 0;
 
 	t0 = k_uptime_get();
 	n0 = n_samples;
@@ -196,13 +331,35 @@ int main(void)
 		atomic_val_t l = atomic_get(&label);
 
 		ble_stream_get_stats(&st);
+		k_spinlock_key_t key = k_spin_lock(&status_lock);
+
+		ns = status;
+		k_spin_unlock(&status_lock, key);
+
 		/* wrap-safe: true while the flash end time is still ahead */
 		if ((int32_t)((uint32_t)atomic_get(&flash_until) - k_uptime_get_32()) > 0) {
-			show_colour(WHITE);
+			show_colour(atomic_get(&flash_colour));
 		} else if (!st.subscribed && (tick / 5) % 2) {
 			show_colour(0); /* blink at 1 Hz: not streaming */
 		} else {
 			show_colour(label_colour[l]);
+		}
+
+		if (display && tick % 2 == 0) { /* 5 Hz */
+			struct ui_state u = {
+				.locked = ns.locked,
+				.heading_deg = heading_deg(ns.psi),
+				.cls = ns.shown,
+				.have_model = features_have_model(),
+				.stopped = ns.stopped,
+				.pothole_flash = ns.potholes > 0 &&
+						 k_uptime_get_32() - ns.pothole_ms < POTHOLE_FLASH_MS,
+				.ble = st.subscribed ? "live" : st.connected ? "conn" : "adv",
+				.label = label_name[l],
+				.potholes = ns.potholes,
+			};
+
+			ui_update(&u);
 		}
 
 		if (tick % 10) {
@@ -213,6 +370,7 @@ int main(void)
 
 			odr = (uint32_t)((uint64_t)(n - n0) * 100000U / (uint64_t)(now - t0));
 			ble_stream_set_odr(odr);
+			atomic_set(&odr_centi, odr);
 			/* repeat the label, so a log that starts late still has it */
 			ble_stream_mark(label_mark[l]);
 			t0 = now;
@@ -220,11 +378,14 @@ int main(void)
 		}
 		printk("# imu %u samples, %u.%02u Hz, fetch errors %u | %s, markers %u | ble %s, "
 		       "payload %u B, interval %u us, phy %u, ll %u B | packets %u, "
-		       "send errors %u, queue drops %u\n",
+		       "send errors %u, queue drops %u | nav %s, heading %d deg, %s, "
+		       "potholes %u, turns %u, proc drops %u\n",
 		       n_samples, odr / 100, odr % 100, fetch_errors, label_mark[l],
 		       (unsigned int)atomic_get(&markers),
 		       st.subscribed ? "streaming" : st.connected ? "connected" : "advertising",
 		       st.payload_max, st.interval_us, st.tx_phy, st.tx_len, st.packets,
-		       st.send_errors, st.queue_drops);
+		       st.send_errors, st.queue_drops, ns.locked ? "locked" : "hold still",
+		       (int)heading_deg(ns.psi), ns.stopped ? "stopped" : features_class_name(ns.shown),
+		       ns.potholes, ns.turns, proc_drops);
 	}
 }

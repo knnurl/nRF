@@ -1,18 +1,24 @@
 # road_monitor
 
 Bike road monitor on the XIAO nRF52840 Sense. The design and stage plan are in
-[SPEC.md](SPEC.md). **Built so far:** the stage 3 logger, the IMU at ~208 Hz streamed
-over BLE (Nordic UART Service) with field labels and pothole markers from two buttons.
-It builds on the clean SDK: the 3 local edits to the SDK's board file are reverted
-(kept in [sdk-local-edits.patch](sdk-local-edits.patch); the overlay sets the power rails).
+[SPEC.md](SPEC.md).
+
+**Status (2026-12-26):** the stage 5 firmware is built but not yet run on the board. It
+is the stage 3 logger (the IMU at ~208 Hz streamed over BLE, the Nordic UART Service,
+with field labels and pothole markers from two buttons) plus processing on the board:
+MEKF heading and turn events, road features, stopped and pothole detectors, the road
+classifier (a placeholder until real rides are trained) and the round display. The
+lightweight logger alone is the git tag **`stage3-logger`**. Both build on the clean SDK:
+the 3 local edits to the SDK's board file are reverted (kept in
+[sdk-local-edits.patch](sdk-local-edits.patch); the overlay sets the power rails).
 
 ## Wiring
 
 | Part | XIAO pin | Note |
 |---|---|---|
-| Button A (label) | D7 | to GND; internal pull-up |
+| Button A (label, heading reset) | D7 | to GND; internal pull-up |
 | Button B (pothole) | D0 | to GND; internal pull-up (moved from D8, the display clock) |
-| Display (stage 2) | D1 CS, D2 RST, D3 DC, D8 SCK, D10 MOSI | see `display_test` |
+| Display GC9A01 | D1 CS, D2 RST, D3 DC, D8 SCK, D10 MOSI, 3V3, GND | checked alone with `display_test` |
 
 ## Build and flash
 
@@ -20,11 +26,20 @@ nRF Connect sidebar → `road_monitor` → board `xiao_ble/nrf52840/sense` → B
 (pristine after changing `prj.conf` or the overlay). Double-tap reset, then Flash, or
 copy `build/road_monitor/zephyr/zephyr.uf2` onto the `XIAO-SENSE` drive.
 
+| Image | Size | Use |
+|---|---|---|
+| full firmware (this branch) | 465 KB flash, 118 KB RAM | dashboard, live detection, and the same raw stream |
+| logger (tag `stage3-logger`) | 179 KB flash, 70 KB RAM | rides for training, no display needed |
+
+To build the logger again: `git worktree add ../logger stage3-logger` (its source, next to
+this repo), then build `../logger/road_monitor` the same way.
+
 ## What the board shows
 
-**Button A** cycles the label off → smooth → rough → gravel → off; each press sends
-`# label <name>`. **Button B** sends `# pothole`, a look-back marker: press it 0.5–1.5 s
-*after* the impact, once it's safe to take a hand off (spec section 5).
+**Button A**, short press: cycles the label off → smooth → rough → gravel → off and sends
+`# label <name>` (on release). **Held 1.5 s**: resets the heading to 0° (LED flashes cyan,
+`# heading reset`). **Button B** sends `# pothole`, a look-back marker: press it
+0.5–1.5 s *after* the impact, once it's safe to take a hand off (spec section 5).
 
 | LED | Meaning |
 |---|---|
@@ -32,18 +47,29 @@ copy `build/road_monitor/zephyr/zephyr.uf2` onto the `XIAO-SENSE` drive.
 | steady | streaming to a phone |
 | blinking (1 Hz) | not streaming: no phone, or notifications off |
 | white flash | pothole marker sent |
+| cyan flash | heading reset |
 | blinking red | start-up failed; the USB console repeats the reason every second |
+
+**Display** (spec section 3): the outer ring is the road class (green smooth, amber
+rough, brown gravel, grey stopped, dark = no class yet) and turns red for 0.6 s on a
+detected pothole. The centre shows "hold still" until the gyro bias locks (the board
+must be still for ~1.3 s), then an arrow and the heading in degrees, clockwise from
+the direction at the lock or the last reset. Top: the class name (`NO MODEL` until
+`src/model.h` is trained). Bottom: BLE (`adv`, `conn`, `live`), the label, and the
+number of detected potholes.
 
 The USB console prints a status line every second, for example:
 
 ```
 # imu 20800 samples, 208.45 Hz, fetch errors 0 | label smooth, markers 3 | ble streaming,
   payload 244 B, interval 30000 us, phy 1, ll 251 B | packets 2900, send errors 0, queue drops 0
+  | nav locked, heading 87 deg, no model, potholes 1, turns 2, proc drops 0
 ```
 
 `payload` is bytes per notification (ATT MTU − 3), `phy 2` is the 2 Mbit/s radio mode,
 `ll` the link-layer packet size. `queue drops` counts samples lost because the link fell
-behind by more than ~2.5 s.
+behind by more than ~2.5 s; `proc drops` samples the processing fell behind on (should
+stay 0).
 
 ## Stream format
 
@@ -54,6 +80,12 @@ delivered, so a jump in it is exactly the number of samples lost. Every 10 s a
 followed by the current `# label <name>`, so a log that starts late still knows the label.
 Button markers (`# label <name>`, `# pothole`) sit between the samples they were pressed
 between. Lines starting with `#` are never data.
+
+The full firmware adds its own markers: `# locked` (bias lock), `# turn left` /
+`# turn right`, `# detected pothole` (not `# pothole`, which is always the button),
+`# class smooth|rough|gravel|stopped` when the display's class changes, and
+`# heading reset`. `ml/split.py` uses only the button markers, so logs from either
+image train the same way.
 
 ## Testing
 
@@ -79,7 +111,19 @@ sizes, lost samples, the measured rate and whether accel and gyro look sane.
 
 **Buttons:** while streaming, press A four times (the LED goes green, yellow, magenta,
 blue) and B once (white flash). `stream_check.py` lists each marker with its time in the
-stream; the USB status line counts `markers 5`.
+stream; the USB status line counts `markers 5`. Full firmware: also hold A for 2 s (cyan
+flash, the heading reads 0°, `markers 6`).
+
+**Full firmware, first run** (no rides needed):
+1. Board still on the desk at power-on: the display shows "hold still", then within ~2 s
+   an arrow at 0°; status line `nav locked`; the stream has `# locked`.
+2. Turn the board flat on the desk by 90° to the right over ~2 s: the arrow and the
+   heading read ~90°; a `# turn right` marker and `turns 1`. Turn back: ~0°, `turn left`.
+3. Leave it still for 10 minutes: the heading should drift by less than ~5°.
+4. Rap the board's edge sharply (the threshold is 2 g of 5 Hz high-passed |a|):
+   `# detected pothole`, the ring flashes red, `potholes 1`.
+5. `proc drops 0` and `queue drops 0` throughout; the stream still checks clean with
+   `stream_check.py`.
 
 ## PC side (`ml/`)
 
@@ -97,6 +141,7 @@ the C, so the firmware can be checked against it.
 | `split.py` | labelled segments (2 s trimmed at each label change) and pothole events |
 | `train.py` | stopped detector, road classifier, pothole threshold → `src/model.h` |
 | `test_pipeline.py` | stage 4 check on synthetic rides: `python ml/test_pipeline.py` |
+| `test_parity.py` | stage 5 check: builds `src/{monitor,mekf,features}.c` + the SDK's CMSIS-DSP with clang for the PC (`tests/parity_main.c`) and compares C with Python sample by sample: `python ml/test_parity.py` |
 
 **After rides** (one phone log per ride, in e.g. `rides/`):
 ```
@@ -106,8 +151,11 @@ python ml/train.py rides/*.txt --compare         # train; writes src/model.h
 ```
 `train.py` reports leave-one-ride-out accuracy (needs ≥ 2 labelled rides), the confusion
 matrix, the stopped thresholds and the pothole detector's precision/recall. `--compare`
-tries both road signals (`|a|` and the 3-axis sum) and keeps the better one. Rebuild the
-firmware after `src/model.h` changes.
+tries both road signals (`|a|` and the 3-axis sum) and keeps the better one. It
+overwrites the placeholder `src/model.h` (kept in git so the build always tracks it);
+rebuild and flash afterwards. Board-vs-PC check: replay a ride log from the full firmware
+through `ml/monitor.py` and compare its `# turn`, `# class` and `# detected pothole`
+markers with the board's (heading uses the nominal 208 Hz until the first `# odr`).
 
 `test_mekf.py` runs the spec's scenarios (still, 90° turns, 0.5 g braking, a 20° banked
 turn, gravel, stops with ZARU, power-on while riding, a slow U-turn, heading reset) with

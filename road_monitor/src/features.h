@@ -43,5 +43,6 @@ int features_init(struct features *f);
 int features_push(struct features *f, const float acc[3], const float gyr[3],
 		  struct feat_window *w);
 const char *features_class_name(int cls);
+bool features_have_model(void); /* false until src/model.h exists */
 
 #endif

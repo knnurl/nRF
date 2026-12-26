@@ -12,12 +12,7 @@
 
 #include "features.h"
 
-/* src/model.h from ml/train.py; until then the placeholder's defaults */
-#if __has_include("model.h")
-#include "model.h"
-#else
-#include "model_placeholder.h"
-#endif
+#include "model.h" /* written by ml/train.py; a placeholder until then */
 
 /* Inclusive FFT bins at 208 Hz / 256 = 0.8125 Hz per bin (ml/features.py BANDS) */
 static const uint8_t band_lo[4] = {7, 13, 25, 62};
@@ -193,5 +188,10 @@ int features_push(struct features *f, const float acc[3], const float gyr[3],
 
 const char *features_class_name(int cls)
 {
-	return cls >= 0 && cls < MODEL_N_CLASSES ? model_classes[cls] : "no model";
+	return cls >= 0 && cls < MODEL_N_CLASSES ? model_classes[cls] : HAVE_MODEL ? "-" : "no model";
+}
+
+bool features_have_model(void)
+{
+	return HAVE_MODEL;
 }

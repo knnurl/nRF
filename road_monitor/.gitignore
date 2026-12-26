@@ -6,5 +6,6 @@
 /build*/
 
 # generated
-build.log
+build*.log
+.worklog.md
 __pycache__/

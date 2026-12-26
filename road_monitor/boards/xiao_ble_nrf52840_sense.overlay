@@ -1,5 +1,7 @@
 #include <zephyr/dt-bindings/gpio/gpio.h>
 #include <zephyr/dt-bindings/input/input-event-codes.h>
+#include <zephyr/dt-bindings/mipi_dbi/mipi_dbi.h>
+#include <zephyr/dt-bindings/display/panel.h>
 
 /*
  * Start the IMU driver from main() instead of at boot: the LSM6DS3TR-C's first
@@ -29,7 +31,7 @@
 };
 
 / {
-	buttons {
+	road_buttons: buttons {
 		compatible = "gpio-keys";
 
 		button_a: button_a {
@@ -44,4 +46,53 @@
 			zephyr,code = <INPUT_KEY_B>;
 		};
 	};
+
+	/* Button A: short press -> INPUT_KEY_L (next label, sent on release);
+	 * held 1.5 s -> INPUT_KEY_H (heading reset, sent while still held).
+	 */
+	longpress {
+		compatible = "zephyr,input-longpress";
+		input = <&road_buttons>;
+		input-codes = <INPUT_KEY_A>;
+		short-codes = <INPUT_KEY_L>;
+		long-codes = <INPUT_KEY_H>;
+		long-delay-ms = <1500>;
+	};
+
+	/* GC9A01 1.28" round 240x240 TFT, as verified in display_test.
+	 * Wiring: VCC-3V3, GND-GND, SCL-D8 (SCK), SDA-D10 (MOSI), DC-D3, CS-D1, RST-D2.
+	 */
+	chosen {
+		zephyr,display = &gc9a01_lcd;
+	};
+
+	mipi_dbi_lcd {
+		compatible = "zephyr,mipi-dbi-spi";
+		spi-dev = <&xiao_spi>;
+		dc-gpios = <&xiao_d 3 GPIO_ACTIVE_HIGH>;
+		reset-gpios = <&xiao_d 2 GPIO_ACTIVE_LOW>;
+		write-only;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		gc9a01_lcd: gc9a01@0 {
+			compatible = "galaxycore,gc9x01x";
+			reg = <0>;
+			mipi-max-frequency = <DT_FREQ_M(8)>;
+			mipi-mode = "MIPI_DBI_MODE_SPI_4WIRE";
+			pixel-format = <PANEL_PIXEL_FORMAT_RGB_565>;
+			width = <240>;
+			height = <240>;
+			display-inversion;
+		};
+	};
+};
+
+/* xiao_spi is spi2, legacy nordic,nrf-spi on this board (an interrupt per byte);
+ * SPIM sends whole buffers by EasyDMA, so drawing never blocks sampling.
+ */
+&xiao_spi {
+	compatible = "nordic,nrf-spim";
+	status = "okay";
+	cs-gpios = <&xiao_d 1 GPIO_ACTIVE_LOW>;
 };

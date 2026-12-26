@@ -14,7 +14,8 @@ One log file per ride (ridelog.py format). Steps:
    (whole rides: windows of one ride are near-copies of each other).
 3. Pothole detector: |hp| threshold with 1 s refractory that best matches the
    aligned presses (F1, a detection within 0.25 s of an event).
-4. Write src/model.h for the firmware (and return the same float32 values).
+4. Write src/model.h for the firmware, replacing the placeholder (and return the
+   same float32 values). Rebuild the firmware afterwards.
 """
 import argparse
 import pathlib
