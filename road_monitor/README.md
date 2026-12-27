@@ -76,6 +76,12 @@ instruction or the degrees (spec section 11). A hit that looks like a wheelie la
 doesn't count as a pothole (`landings` in the status line, `# detected landing` in the
 stream).
 
+**Pothole map** (Road Nav app, off until switched on): the app places the board's hits on
+the phone's GPS, merges repeat passes, and lists the potholes with an overview map. From
+there: open one in Maps, report a confirmed one to the council through FixMyStreet's form
+in the browser, or share the map as KML or GeoJSON. "Warn me before known potholes" sends
+the amber pill to the board. Everything stays on the phone (spec section 11).
+
 **Preview on the PC** (no board or display): `python tools/ui_preview/render.py` builds
 the firmware's `src/ui.c` with LVGL from the SDK (host clang, as for `test_parity.py`)
 and renders each screen to `build_preview/out/*.png` and `sheet.png`.

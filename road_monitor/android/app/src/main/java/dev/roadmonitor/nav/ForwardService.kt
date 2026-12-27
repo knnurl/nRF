@@ -10,7 +10,6 @@ import android.app.Service
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
-import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import android.os.SystemClock
@@ -27,6 +26,7 @@ import kotlinx.coroutines.launch
 
 /**
  * Foreground service that owns [BleLink] and [NavScheduler], collects [NavRepository.instruction],
+ * keeps the pothole map ([LocationTracker], [HitPlacer], [PotholeStore]) while it is on,
  * and holds a renewable PARTIAL_WAKE_LOCK while navigating so the 5 s ticker keeps running
  * with the screen off.
  */
@@ -44,11 +44,17 @@ class ForwardService : Service() {
         const val ACTION_STOP = "dev.roadmonitor.nav.ACTION_STOP"
         const val ACTION_FORGET = "dev.roadmonitor.nav.ACTION_FORGET"
         const val ACTION_SEND_TEST = "dev.roadmonitor.nav.ACTION_SEND_TEST"
+        /** The pothole map or its location permission was switched while forwarding. */
+        const val ACTION_MAP_CHANGED = "dev.roadmonitor.nav.ACTION_MAP_CHANGED"
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val scheduler = NavScheduler()
     private lateinit var bleLink: BleLink
+    private lateinit var tracker: LocationTracker
+    private var placer = HitPlacer()
+    private var lastWarning: Int? = null
+    private var status = "Searching"
     private var wakeLock: PowerManager.WakeLock? = null
 
     private var collectorJob: Job? = null
@@ -65,8 +71,16 @@ class ForwardService : Service() {
             context = applicationContext,
             onReady = { handleBleReady() },
             onStatusChanged = { status -> updateForegroundNotification(status) },
-            onMessageWritten = { scheduler.onMessageWritten(SystemClock.elapsedRealtime()) }
+            onMessageWritten = { bytes ->
+                // A warning doesn't keep the board's directions alive, so it doesn't count here.
+                if (bytes[0] != RoadProtocol.TYPE_HAZARD) {
+                    scheduler.onMessageWritten(SystemClock.elapsedRealtime())
+                }
+            },
+            onRoad = { handleRoad(it) }
         )
+        PotholeStore.init(applicationContext)
+        tracker = LocationTracker(applicationContext) { handleFix(it) }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -80,6 +94,11 @@ class ForwardService : Service() {
 
             ACTION_FORGET -> {
                 bleLink.forgetBoard()
+                return START_STICKY
+            }
+
+            ACTION_MAP_CHANGED -> {
+                if (collectorJob != null && ensureForeground(status)) applyMapping()
                 return START_STICKY
             }
 
@@ -113,6 +132,7 @@ class ForwardService : Service() {
 
     private fun startForwarding() {
         bleLink.start()
+        applyMapping()
         if (collectorJob == null) {
             collectorJob = scope.launch {
                 NavRepository.instruction.collect { instruction ->
@@ -137,8 +157,46 @@ class ForwardService : Service() {
         tickerJob?.cancel()
         tickerJob = null
         releaseWakeLock()
+        tracker.stop()
         bleLink.stop()
+        NavRepository.updateRoad { it.copy(board = null, warningM = null) }
         stopForeground(STOP_FOREGROUND_REMOVE)
+    }
+
+    private fun applyMapping() {
+        if (PotholeStore.state.value.mapping) tracker.start() else tracker.stop()
+    }
+
+    private fun handleRoad(message: RoadMessage) {
+        when (message) {
+            is RoadState -> NavRepository.updateRoad { it.copy(board = message) }
+            is RoadHit -> {
+                Log.i(TAG, "Hit #${message.seq} ${message.kind}, ${message.ageMs} ms ago")
+                if (PotholeStore.state.value.mapping) {
+                    keep(placer.onHit(message, SystemClock.elapsedRealtime()))
+                }
+            }
+        }
+    }
+
+    private fun handleFix(fix: Fix) {
+        keep(placer.onFix(fix))
+        val map = PotholeStore.state.value
+        val ahead = if (map.warnings) HazardWatcher.ahead(fix, map.spots) else null
+        if (bleLink.isReady && (ahead != null || lastWarning != null)) {
+            bleLink.sendNow(RoadProtocol.encodeHazard(ahead), "0x04 pothole ahead: ${ahead ?: "none"}")
+        }
+        lastWarning = ahead
+        NavRepository.updateRoad {
+            it.copy(gps = "Within ${fix.accuracyM.toInt()} m", warningM = ahead)
+        }
+    }
+
+    private fun keep(placed: List<PlacedHit>) {
+        if (placed.isNotEmpty()) PotholeStore.add(applicationContext, placed)
+        NavRepository.updateRoad {
+            it.copy(withoutPosition = placer.withoutPosition, notRiding = placer.notRiding)
+        }
     }
 
     private fun handleBleReady() {
@@ -247,16 +305,21 @@ class ForwardService : Service() {
             return false
         }
 
+        this.status = status
         val notification = buildNotification(status)
+        val link = ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
         return try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val map = PotholeStore.state.value.mapping && LocationTracker.allowed(this)
+            try {
                 startForeground(
-                    NOTIFICATION_ID,
-                    notification,
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+                    NOTIFICATION_ID, notification,
+                    if (map) link or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION else link
                 )
-            } else {
-                startForeground(NOTIFICATION_ID, notification)
+            } catch (e: SecurityException) {
+                // Restarted by Android in the background: location isn't allowed from there.
+                if (!map) throw e
+                Log.w(TAG, "No location while restarted in the background", e)
+                startForeground(NOTIFICATION_ID, notification, link)
             }
             true
         } catch (e: SecurityException) {
@@ -277,6 +340,7 @@ class ForwardService : Service() {
     }
 
     private fun updateForegroundNotification(status: String) {
+        this.status = status
         if (!NavRepository.bleState.value.forwarding) return
         val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
         nm.notify(NOTIFICATION_ID, buildNotification(status))

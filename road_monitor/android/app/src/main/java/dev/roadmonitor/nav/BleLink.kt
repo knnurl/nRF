@@ -6,6 +6,7 @@ import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothGatt
 import android.bluetooth.BluetoothGattCallback
 import android.bluetooth.BluetoothGattCharacteristic
+import android.bluetooth.BluetoothGattDescriptor
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
 import android.bluetooth.BluetoothStatusCodes
@@ -22,6 +23,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import java.util.UUID
 
 /**
  * Thin Android BLE GATT client for Road Nav.
@@ -33,6 +35,7 @@ import android.util.Log
  * - Subsequent connections use connectGatt(context, true, ..., TRANSPORT_LE).
  * - Requests MTU 247 then discovers services (with 10 s timeout); never touches other services,
  *   never bonds, and never requests HIGH connection priority.
+ * - Turns on the board's road notifications (spec section 11), if it has them, before any write.
  * - Serializes writes in a single queue with one operation in flight, 1 s write watchdog,
  *   and image-chunk queue hygiene.
  */
@@ -41,7 +44,8 @@ class BleLink(
     private val context: Context,
     private val onReady: () -> Unit,
     private val onStatusChanged: (String) -> Unit,
-    private val onMessageWritten: () -> Unit
+    private val onMessageWritten: (ByteArray) -> Unit,
+    private val onRoad: (RoadMessage) -> Unit
 ) {
     companion object {
         private const val TAG = "RoadNav"
@@ -58,6 +62,7 @@ class BleLink(
         private const val BUSY_RETRY_MS = 20L
         private const val MAX_BUSY_RETRIES = 25
         private const val WRITE_WATCHDOG_MS = 1_000L
+        private val CCC_UUID: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
 
         // Normal disconnect statuses where autoConnect recovers cleanly:
         // 0 = success, 8 = supervision timeout, 19 = remote terminated, 22 = local host terminated
@@ -84,6 +89,7 @@ class BleLink(
     private var scanning = false
     private var gatt: BluetoothGatt? = null
     private var navChar: BluetoothGattCharacteristic? = null
+    private var pendingNavChar: BluetoothGattCharacteristic? = null   // until the link is set up
     private var usingAutoConnect = false
     private var servicesDiscoveryStarted = false
 
@@ -192,6 +198,16 @@ class BleLink(
             for (msg in messages) {
                 queue.addLast(QueuedWrite(msg))
             }
+            pumpQueue()
+        }
+    }
+
+    /** Ahead of everything queued: a warning can't wait behind an image. Safe between chunks. */
+    fun sendNow(bytes: ByteArray, label: String) {
+        handler.post {
+            if (!isReady) return@post
+            queue.removeAll { it.bytes[0] == bytes[0] }
+            queue.addFirst(QueuedWrite(ScheduledMessage(bytes, label)))
             pumpQueue()
         }
     }
@@ -375,6 +391,7 @@ class BleLink(
         queue.clear()
         inFlight = null
         navChar = null
+        pendingNavChar = null
         servicesDiscoveryStarted = false
         currentMtu = 23
         try {
@@ -452,6 +469,7 @@ class BleLink(
                         queue.clear()
                         inFlight = null
                         navChar = null
+                        pendingNavChar = null
                         servicesDiscoveryStarted = false
 
                         if (!started) {
@@ -497,7 +515,6 @@ class BleLink(
         override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
             handler.post {
                 if (g !== gatt) return@post
-                handler.removeCallbacks(discoveryTimeoutRunnable)
                 if (status != BluetoothGatt.GATT_SUCCESS) {
                     resetLink("service discovery failed ($status)")
                     return@post
@@ -506,15 +523,45 @@ class BleLink(
                 val ch = service?.getCharacteristic(NavProtocol.CHAR_UUID)
                 if (ch == null) {
                     Log.w(TAG, "Nav service/characteristic missing on board")
+                    handler.removeCallbacks(discoveryTimeoutRunnable)
                     navChar = null
                     updateState("board firmware has no nav service")
                     return@post
                 }
-                navChar = ch
-                updateState("Connected")
-                Log.i(TAG, "Nav characteristic ready (MTU=$currentMtu)")
-                onReady()
+                pendingNavChar = ch
+                // One GATT operation at a time: writes start once the board has confirmed
+                // the subscription. The discovery timeout still covers this step.
+                val road = service.getCharacteristic(RoadProtocol.CHAR_UUID)
+                if (road == null || !subscribe(g, road)) {
+                    Log.i(TAG, "No road channel on this board firmware")
+                    linkReady()
+                }
             }
+        }
+
+        override fun onDescriptorWrite(g: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
+            handler.post {
+                if (g !== gatt || navChar != null) return@post
+                Log.i(TAG, "Road notifications on (status=$status)")
+                linkReady()
+            }
+        }
+
+        override fun onCharacteristicChanged(
+            g: BluetoothGatt,
+            characteristic: BluetoothGattCharacteristic,
+            value: ByteArray
+        ) = received(g, characteristic, value)
+
+        @Deprecated("Called on Android 12 only")
+        @Suppress("DEPRECATION")
+        override fun onCharacteristicChanged(g: BluetoothGatt, characteristic: BluetoothGattCharacteristic) =
+            received(g, characteristic, characteristic.value ?: ByteArray(0))
+
+        private fun received(g: BluetoothGatt, ch: BluetoothGattCharacteristic, value: ByteArray) {
+            if (ch.uuid != RoadProtocol.CHAR_UUID) return
+            val message = RoadProtocol.decode(value.copyOf()) ?: return
+            handler.post { if (g === gatt) onRoad(message) }
         }
 
         override fun onCharacteristicWrite(
@@ -537,13 +584,34 @@ class BleLink(
                             bytesSent = it.bytesSent + finished.bytes.size
                         )
                     }
-                    onMessageWritten()
+                    onMessageWritten(finished.bytes)
                 } else {
                     Log.w(TAG, "Write failed: status=$status (${finished.label})")
                     onWriteFailed(finished)
                 }
                 pumpQueue()
             }
+        }
+    }
+
+    private fun linkReady() {
+        handler.removeCallbacks(discoveryTimeoutRunnable)
+        navChar = pendingNavChar ?: return
+        updateState("Connected")
+        Log.i(TAG, "Nav characteristic ready (MTU=$currentMtu)")
+        onReady()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun subscribe(g: BluetoothGatt, ch: BluetoothGattCharacteristic): Boolean {
+        val ccc = ch.getDescriptor(CCC_UUID) ?: return false
+        if (!g.setCharacteristicNotification(ch, true)) return false
+        val on = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            g.writeDescriptor(ccc, on) == BluetoothStatusCodes.SUCCESS
+        } else {
+            ccc.value = on
+            g.writeDescriptor(ccc)
         }
     }
 

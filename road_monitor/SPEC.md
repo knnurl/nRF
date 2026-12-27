@@ -528,10 +528,10 @@ board: hit > 2 g ─► wheelie check ─► notify {kind, age, peak} ─► pho
 |---|---|---|
 | Who does what | The board detects; the phone locates, stores, warns and reports | the board has no GPS; the phone already runs Road Nav during rides |
 | Position | The phone keeps its last minutes of GPS fixes and interpolates at (receive time − age); for button B, 1 s earlier | hits wait in the board's queue (32) while disconnected; phone GPS is good to ~3–5 m |
-| One pothole or two | Hits within ~8 m (or the GPS accuracy, if worse) are one spot | repeat passes land a few metres apart |
-| Real pothole? | **Confirmed** after hits on 2 separate rides, or a button B press; otherwise only a candidate. Several clean passes mark it as possibly repaired | one hit can be a kerb, a drain cover (Boston's Street Bump found those most often) or a wheelie; combining passes is what the literature recommends |
-| Warning | Off by default; confirmed spots only, within 30° of the GPS course and ~5 s ahead (20–60 m) | early enough to steer, late enough to matter |
-| Council | **FixMyStreet**, one report per spot, started by the user: it routes to the right council anywhere in the UK. Its documented `POST /import` takes lat/lon, subject, text, photo, name and email, and emails the user a link to check and submit. Also: share the reviewed list as a file (GeoJSON/CSV) | nothing reaches a council without a person checking it; its rules forbid flooding, so no bulk sending. Its Open311 API is read-only |
+| One pothole or two | Hits riding the same way (within 90°) and within 2.5 × the GPS accuracy (8–15 m) are one spot; its place is the average of the passes | two passes differ by up to ~2.5 × the accuracy; the other side of the road is another pothole, and the council needs to know which |
+| Real pothole? | **Confirmed** after a second pass 10 min or more later, or a button B press; otherwise only "seen once". Hits below 1.5 m/s, without good GPS around them, or tagged as a landing are left out. A clean pass proves nothing: riders steer around known potholes. The rider deletes repaired ones | one hit can be a kerb or a drain cover (Boston's Street Bump found those most often); combining passes is what the literature recommends |
+| Warning | Off by default; confirmed spots only, same direction (45°), within 8 m of the line of travel, 5 s ahead (20–60 m) | early enough to steer, late enough to matter |
+| Council | **FixMyStreet**, one report per spot: Road Nav opens its report form in the browser with the place, title and facts filled in (checked 2026-12-26). The rider sees reports already made there, adds a photo and submits. Also: the map as KML (Google My Maps) or GeoJSON | it routes to the right council anywhere in the UK; nothing is sent without a person; Road Nav needs no internet permission and never handles a name or email. Its `POST /import` would need both; its Open311 API is read-only; its rules forbid flooding, so no bulk sending |
 | Collective map | First: all of one user's rides. Several users: merge exported files; a shared server only if that proves useful | a server means accounts, location data protection and moderation |
 | Privacy | Location only while forwarding runs; everything stays on the phone until exported or reported; only the spots are shared, never the ride's track | ride tracks show home and habits |
 | Stand-in states | The board flags them (no `ROAD_REAL_MODEL`): the app must never report a road class without that flag | SHAKE is not a road condition |
@@ -556,9 +556,9 @@ Needs checking with real wheelies.
 | # | Work | Verified by |
 |---|---|---|
 | 7a | Board: road channel, wheelie check, `0x04` warning on the display. **Built and flashed 2026-12-26** | host tests pass; over the air: `tools/road_check.py` (not run yet: the PC's Bluetooth was off) |
-| 7b | App: location, hit placement, spots, list and map file export | JVM tests on synthetic tracks; one ride past a known pothole, twice |
-| 7c | App: warning toggle | JVM tests; the display counts down on the second pass |
-| 7d | App: council report from the review list | one real report, checked in FixMyStreet's email before submitting |
+| 7b | App: location, hit placement, spots, list, overview and map file export. **Built 2026-12-26** | 52 JVM tests; 200 simulated sets of rides with GPS errors: 800/800 potholes confirmed within 6 m, 1 duplicate. Still to do: one ride past a known pothole, twice |
+| 7c | App: warning toggle. **Built** | the same simulation: warned 12–45 m ahead every time, no false or wrong-way warning; on the virtual phone with simulated GPS. Still to do: on the display |
+| 7d | App: council report from the list. **Built** | the form opens filled in. Still to do: one real report |
 
 ## Review log
 

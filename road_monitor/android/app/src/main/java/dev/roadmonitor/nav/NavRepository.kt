@@ -15,6 +15,15 @@ data class BleUiState(
     val failedWrites: Int = 0
 )
 
+/** Live road-channel and GPS status; the map itself is in [PotholeStore]. */
+data class RoadUiState(
+    val board: RoadState? = null,
+    val gps: String = "Off",
+    val withoutPosition: Int = 0,
+    val notRiding: Int = 0,
+    val warningM: Int? = null
+)
+
 /**
  * App-wide singleton holding the latest Google Maps navigation state, capture counters,
  * and BLE forwarding status.
@@ -43,6 +52,13 @@ object NavRepository {
 
     private val _bleState = MutableStateFlow(BleUiState())
     val bleState: StateFlow<BleUiState> = _bleState.asStateFlow()
+
+    private val _road = MutableStateFlow(RoadUiState())
+    val road: StateFlow<RoadUiState> = _road.asStateFlow()
+
+    fun updateRoad(transform: (RoadUiState) -> RoadUiState) {
+        _road.value = transform(_road.value)
+    }
 
     fun updateSnapshot(snapshot: NavSnapshot, parsed: NavInstruction?) {
         _latestSnapshot.value = snapshot
